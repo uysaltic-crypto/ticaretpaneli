@@ -272,8 +272,16 @@
           <option value="code-desc">Ana ürün koduna göre Z-A</option>
           <option value="stock-desc">Merkezi stok: çoktan aza</option>
           <option value="stock-asc">Merkezi stok: azdan çoğa</option>
+          <option value="price-desc">Fiyat: çoktan aza</option>
+          <option value="price-asc">Fiyat: azdan çoğa</option>
           <option value="category-asc">Kategoriye göre</option>
         </select>
+        <input type="number" id="stockMin" min="0" placeholder="Min stok" title="Merkezi stoğu bu sayı ve üzeri olan ürünleri gösterir (örn. 1 → stokta olanlar)" style="width:90px;" oninput="stockSearchInput()">
+        <input type="number" id="stockMax" min="0" placeholder="Maks stok" title="Merkezi stoğu bu sayı ve altı olan ürünleri gösterir" style="width:90px;" oninput="stockSearchInput()">
+        <input type="number" id="priceMin" min="0" step="0.01" placeholder="Min fiyat" title="Fiyatı bu tutar ve üzeri olan ürünleri gösterir" style="width:90px;" oninput="stockSearchInput()">
+        <input type="number" id="priceMax" min="0" step="0.01" placeholder="Maks fiyat" title="Fiyatı bu tutar ve altı olan ürünleri gösterir" style="width:90px;" oninput="stockSearchInput()">
+        <button class="ghost small" onclick="stockInstock()" title="Stok adedi 1 ve üzeri olanları göster, fiyatı çoktan aza sırala">Stokta olanlar · pahalıdan ucuza</button>
+        <button class="ghost small" onclick="stockClearFilters()" title="Stok/fiyat filtrelerini temizle">Filtreleri temizle</button>
         <input type="text" id="stockLetters" placeholder="Baş harf: M, K" title="Adı bu harf(ler) veya kelime(ler)le başlayan ürünleri gösterir. Birden fazla için virgül veya boşluk kullan (örn. M, K)" style="width:110px;" oninput="stockSearchInput()">
         <button class="ghost small" id="selModeBtn" onclick="toggleSelectMode()" title="Ürünleri işaretleyip toplu fiyat değiştirmek ya da silmek için">Ürün seç</button>
         <span id="selTools" style="display:none; align-items:center; gap:6px;">
@@ -1478,6 +1486,25 @@ function platformChipHtml(p, pl, rootCode) {
     </div>`;
 }
 
+// Ürünün geçerli fiyatı: Mağaza fiyatı doluysa o, boşsa platform fiyatlarının en düşüğü
+// (kartta "otomatik" davranışıyla aynı). Fiyatı olmayan ürün 0 sayılır.
+function stockEffectivePrice(p) {
+  const sp = Number(p.storePrice);
+  if (sp > 0) return sp;
+  const vals = Object.values(p.prices || {}).map(Number).filter(n => n > 0);
+  return vals.length ? Math.min(...vals) : 0;
+}
+// Hızlı filtre: stok >= 1 ve fiyat çoktan aza
+function stockInstock() {
+  document.getElementById('stockMin').value = 1;
+  document.getElementById('stockSort').value = 'price-desc';
+  stockResetRender();
+}
+function stockClearFilters() {
+  ['stockMin', 'stockMax', 'priceMin', 'priceMax'].forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
+  stockResetRender();
+}
+
 // Arama + sıralamaya göre ekranda görünecek ana ürün listesi (DOM'a dokunmaz).
 function stockComputeView() {
   const q = (document.getElementById('stockSearch').value || '').trim().toLocaleLowerCase('tr');
@@ -1503,10 +1530,20 @@ function stockComputeView() {
     });
   }
 
+  // Stok adedi ve fiyat aralığı filtresi
+  const numOf = (id) => { const el = document.getElementById(id); const v = el ? String(el.value).trim().replace(',', '.') : ''; return v === '' || isNaN(Number(v)) ? null : Number(v); };
+  const minS = numOf('stockMin'), maxS = numOf('stockMax'), minP = numOf('priceMin'), maxP = numOf('priceMax');
+  if (minS !== null) list = list.filter(p => (Number(p.centralStock) || 0) >= minS);
+  if (maxS !== null) list = list.filter(p => (Number(p.centralStock) || 0) <= maxS);
+  if (minP !== null) list = list.filter(p => stockEffectivePrice(p) >= minP);
+  if (maxP !== null) list = list.filter(p => stockEffectivePrice(p) <= maxP);
+
   const sortVal = document.getElementById('stockSort').value;
   const collator = new Intl.Collator('tr');
   list = [...list].sort((a, b) => {
     switch (sortVal) {
+      case 'price-desc': return stockEffectivePrice(b) - stockEffectivePrice(a) || collator.compare(a.name || '', b.name || '');
+      case 'price-asc': return stockEffectivePrice(a) - stockEffectivePrice(b) || collator.compare(a.name || '', b.name || '');
       case 'name-desc': return collator.compare(b.name || '', a.name || '');
       case 'code-asc': return collator.compare(a.code || '', b.code || '');
       case 'code-desc': return collator.compare(b.code || '', a.code || '');
