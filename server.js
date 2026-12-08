@@ -2785,6 +2785,47 @@ app.get("/api/hb/raw-packages", requireAuth, async (req, res) => {
   }
 });
 
+// Tanı: Hepsiburada sipariş uçlarını sırayla dener; hangisi sipariş döndürüyor görmek için.
+// Örn: /api/hb/probe-orders   (isteğe bağlı: ?hours=336)
+app.get("/api/hb/probe-orders", requireAuth, async (req, res) => {
+  if (!hbConfigured()) return res.status(400).json({ ok: false, error: "HB API bilgileri eksik." });
+  const { HB_MERCHANT_ID, HB_ENV } = process.env;
+  const hbAuth = hbAuthConfig();
+  const host = HB_ENV === "test" ? "oms-external-sit.hepsiburada.com" : "oms-external.hepsiburada.com";
+  const hours = Math.min(720, Number(req.query.hours) || 336);
+  const fmt = (t) => new Date(t).toISOString().slice(0, 16).replace("T", " ");
+  const end = Date.now(), begin = end - hours * 3600000;
+  const base = `https://${host}`;
+  const mid = HB_MERCHANT_ID;
+  const candidates = [
+    ["packages (timespan)", `${base}/packages/merchantid/${mid}`, { timespan: hours, limit: 10, offset: 0 }],
+    ["packages (begindate/enddate)", `${base}/packages/merchantid/${mid}`, { begindate: fmt(begin), enddate: fmt(end), limit: 10, offset: 0 }],
+    ["packages status/shipped", `${base}/packages/merchantid/${mid}/status/shipped`, { begindate: fmt(begin), enddate: fmt(end), limit: 10, offset: 0 }],
+    ["packages status/intransit", `${base}/packages/merchantid/${mid}/status/intransit`, { begindate: fmt(begin), enddate: fmt(end), limit: 10, offset: 0 }],
+    ["orders (açık kalemler)", `${base}/orders/merchantid/${mid}`, { limit: 10, offset: 0 }],
+  ];
+  const results = [];
+  for (const [label, url, params] of candidates) {
+    try {
+      const r = await axios.get(url, {
+        auth: hbAuth.auth, params, timeout: 20000, validateStatus: () => true,
+        headers: { "User-Agent": hbAuth.userAgent, Accept: "application/json" },
+      });
+      const d = r.data;
+      const arr = Array.isArray(d) ? d : d?.items || d?.Items || d?.packages || d?.data || [];
+      results.push({
+        label, http: r.status, count: Array.isArray(arr) ? arr.length : null,
+        firstKeys: Array.isArray(arr) && arr[0] ? Object.keys(arr[0]).slice(0, 25) : undefined,
+        firstStatus: Array.isArray(arr) && arr[0] ? (arr[0].status || arr[0].Status || null) : undefined,
+        body: Array.isArray(arr) && arr.length ? undefined : (typeof d === "string" ? d : JSON.stringify(d)).slice(0, 300),
+      });
+    } catch (err) {
+      results.push({ label, error: err.message });
+    }
+  }
+  res.json({ ok: true, hours, results });
+});
+
 // Tanı: Hepsiburada ürün listesinde (stok çekmede kullanılan uç) bir ürünü arar.
 // Örn: /api/hb/raw-listings?q=HBCV00001DC51G  (HB SKU'su, satıcı stok kodu ya da ürün adından bir parça)
 // Ürün listede çıkıyorsa MerchantSku alanı görünür; çıkmıyorsa API o ürünü hiç döndürmüyor demektir.
