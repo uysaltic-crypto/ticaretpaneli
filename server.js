@@ -2563,6 +2563,31 @@ let manualOrders = loadJSON("manual-orders.json", {});
   if (changed) saveJSON("manual-orders.json", manualOrders);
 })();
 
+/* Görülen siparişlerin arşivi: otomatik çekim yalnızca son günleri (Hepsiburada 96 saat) getirdiği için
+   faturası henüz kesilmemiş bir sipariş pencereden çıkınca listeden kayboluyordu. Buraya her görülen
+   sipariş yazılır (120 gün); pencereden çıkanlar "archivedOrders" olarak Faturalar sekmesine verilir.
+   Arşivdeki siparişlerin durumu en son görüldüğü andaki durumdur (sonradan iptal/iade olmuş olabilir). */
+let seenOrders = loadJSON("seen-orders.json", {});
+function rememberOrders(list) {
+  const cutoff = Date.now() - 120 * 86400000;
+  let changed = false;
+  for (const o of list) {
+    if (!o || !o.date || o.platform === "store") continue;
+    const k = orderKeyOf(o), prev = seenOrders[k];
+    if (!prev || prev.status !== o.status || prev.amount !== o.amount || prev.date !== o.date) { seenOrders[k] = o; changed = true; }
+  }
+  for (const k of Object.keys(seenOrders)) if ((seenOrders[k].date || 0) < cutoff) { delete seenOrders[k]; changed = true; }
+  if (changed) saveJSON("seen-orders.json", seenOrders);
+}
+function archivedOrdersList(haveKeys) {
+  return Object.values(seenOrders)
+    .filter((o) => !haveKeys.has(orderKeyOf(o)) && !manualOrders[orderKeyOf(o)])
+    .map((o) => ({ ...o, archived: true }))
+    .sort((a, b) => (b.date || 0) - (a.date || 0));
+}
+// Fatura kesme/PDF gibi işlemler için: canlı + arşiv siparişleri birlikte
+function allKnownOrders() { return [...(cache.orders || []), ...(cache.archivedOrders || [])]; }
+
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function fetchOrdersRange(pid, from, to) {
@@ -2699,6 +2724,8 @@ async function refreshAll() {
   const manualExtra = Object.values(manualOrders).filter((o) => !haveKeys.has(orderKeyOf(o)));
   const merged = [...freshOrders, ...manualExtra, ...storeOrdersNormalized()].sort((a, b) => (b.date || 0) - (a.date || 0));
   const errors = results.map((r) => r.error).filter(Boolean);
+  try { rememberOrders(freshOrders); } catch (e) { errors.push("Sipariş arşivi hatası: " + e.message); }
+  const archivedOrders = archivedOrdersList(new Set([...haveKeys, ...merged.map((o) => orderKeyOf(o))]));
 
   let sync = { changedCount: 0, newOrders: 0 };
   try {
@@ -2712,7 +2739,7 @@ async function refreshAll() {
     errors.push("Otomatik eşleştirme hatası: " + e.message);
   }
 
-  cache = { fetchedAt: new Date().toISOString(), orders: merged, errors, sync };
+  cache = { fetchedAt: new Date().toISOString(), orders: merged, archivedOrders, errors, sync };
   return cache;
 }
 
@@ -3518,7 +3545,7 @@ app.post("/api/invoices/issue", requireAuth, async (req, res) => {
   if (invoiceProvider() === "birfatura") {
     try {
       if (!bfConfigured()) throw new Error("BirFatura anahtarları (BIRFATURA_API_KEY / BIRFATURA_SECRET_KEY / BIRFATURA_INTEGRATION_KEY) tanımlı değil.");
-      const byKey = new Map((cache.orders || []).map((o) => [orderKeyOf(o), o]));
+      const byKey = new Map(allKnownOrders().map((o) => [orderKeyOf(o), o]));
       const results = [];
       for (let i = 0; i < keys.length; i++) {
         const k = keys[i], o = byKey.get(k);
@@ -3544,7 +3571,7 @@ app.post("/api/invoices/issue", requireAuth, async (req, res) => {
   try {
     const sup = logoSupplier();
     sid = await logoLogin();
-    const byKey = new Map((cache.orders || []).map((o) => [orderKeyOf(o), o]));
+    const byKey = new Map(allKnownOrders().map((o) => [orderKeyOf(o), o]));
     const num = await logoNextNumber(sid, new Date().getFullYear());
     const results = [];
     for (const k of keys) {
@@ -3618,7 +3645,7 @@ async function logoGetPdf(sid, uuid) {
 
 // Fatura dosya adı: müşteri adı (kayıt yoksa siparişten bulunur), o da yoksa fatura no / uuid.
 function invoiceNiceName(key, inv) {
-  const ord = (cache.orders || []).find((o) => orderKeyOf(o) === key);
+  const ord = allKnownOrders().find((o) => orderKeyOf(o) === key);
   const cust = String((inv && inv.customer) || (ord && ord.customer) || "").replace(/\s+/g, " ").trim();
   const fallback = String((inv && (inv.no || inv.uuid)) || "fatura").replace(/[^\w.-]/g, "_");
   const clean = cust.replace(/[\\/:*?"<>|\x00-\x1f]/g, "").trim().slice(0, 80);
