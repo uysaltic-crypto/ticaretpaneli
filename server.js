@@ -3145,6 +3145,176 @@ app.post("/api/invoices/logo-test", requireAuth, async (req, res) => {
   }
 });
 
+/* ---------------- Pazaryerlerinin BANA kestiği faturalar (komisyon, hizmet, kargo vb.) ----------------
+   Trendyol "Cari Hesap Ekstresi" servisi (finance/che/.../otherfinancials). Tarih aralığı en fazla
+   15 gün kabul edildiği için istek 14 günlük dilimlere bölünür. PDF dönmez; kayıt listesi/tutar dönmektedir.
+   Diğer platformlar için resmi bir fatura listesi servisi bu panelde henüz bağlı değil. */
+const TY_INBOUND_TYPES = ["DeductionInvoices", "CommissionAgreementInvoice"];
+function tyFinanceBase() {
+  return `https://${process.env.TY_ENV === "test" ? "stageapigw.trendyol.com" : "apigw.trendyol.com"}/integration/finance/che/sellers/${process.env.TY_SELLER_ID}`;
+}
+function tyFinanceGet(path, params) {
+  return axios.get(tyFinanceBase() + path, {
+    auth: { username: process.env.TY_API_KEY, password: process.env.TY_API_SECRET },
+    params,
+    headers: { "User-Agent": `${process.env.TY_SELLER_ID} - SelfIntegration`, Accept: "application/json" },
+    timeout: 30000,
+  });
+}
+function tyFinanceErr(err) {
+  if (err.response?.status === 401 || err.response?.status === 403) return "Trendyol kimlik doğrulama/yetki hatası — API key/secret, seller ID ve (varsa) IP izni kontrol edilmeli.";
+  if (err.response?.data) return `Trendyol hata: ${JSON.stringify(err.response.data).slice(0, 300)}`;
+  return `Trendyol bağlantı hatası: ${err.message}`;
+}
+/* ---- Hepsiburada: Kayıt Bazlı Muhasebe Servisi (mpfinance-external) ----
+   GET /transactions/merchantid/{id}  — Basic Auth (Merchant ID + Servis Anahtarı), User-Agent zorunlu.
+   Offset/Limit (en fazla 100), tarih için RecordDateStart/End. Yanıt alanları dokümanda örneklenmediği için
+   alan adları esnek okunur; ilk kayıt "rawSample" olarak döner (alan eşleşmesi tutmazsa buradan düzeltilir). */
+function hbPick(o, names) {
+  const keys = Object.keys(o || {});
+  for (const n of names) {
+    const k = keys.find((x) => x.toLowerCase() === n.toLowerCase());
+    if (k !== undefined && o[k] !== null && o[k] !== undefined && o[k] !== "") return o[k];
+  }
+  return undefined;
+}
+function hbDateMs(v) {
+  if (v == null || v === "") return null;
+  if (typeof v === "number") return v;
+  const t = Date.parse(v);
+  return isNaN(t) ? null : t;
+}
+function hbNormalizeFin(x) {
+  const amountRaw = Number(hbPick(x, ["amount", "totalAmount", "netAmount", "total", "tutar"]));
+  const amount = isNaN(amountRaw) ? 0 : amountRaw;
+  const isIncome = hbPick(x, ["isIncome"]);
+  let debt = 0, credit = 0;
+  if (typeof isIncome === "boolean") { if (isIncome) credit = Math.abs(amount); else debt = Math.abs(amount); }
+  else if (amount >= 0) debt = amount; else credit = -amount;
+  const type = String(hbPick(x, ["transactionTypeDescription", "transactionTypeName", "transactionType", "type", "recordType"]) ?? "");
+  const ref = String(hbPick(x, ["referenceDocument", "invoiceNumber", "documentNumber", "invoiceNo", "id", "transactionId"]) ?? "");
+  return {
+    id: ref, kind: "hb", type,
+    date: hbDateMs(hbPick(x, ["recordDate", "transactionDate", "date", "createdDate", "invoiceDate"])),
+    description: String(hbPick(x, ["description", "explanation", "note"]) ?? ""),
+    debt, credit, receiptId: null,
+    orderNumber: String(hbPick(x, ["orderNumber", "orderNo"]) ?? ""),
+    paymentOrderId: hbPick(x, ["paymentId", "extractId", "paymentOrderId"]) ?? null,
+    paymentDate: hbDateMs(hbPick(x, ["paymentDate", "dueDate"])),
+    invoiceSerial: ref,
+    isInvoice: hbPick(x, ["isInvoice"]),
+    currency: hbPick(x, ["currencyCode", "currency"]),
+  };
+}
+function hbFinErr(err) {
+  const st = err.response?.status;
+  if (st === 401 || st === 403) return "Hepsiburada kimlik doğrulama/yetki hatası — HB_MERCHANT_ID, HB_SERVICE_KEY ve HB_USERNAME (User-Agent) kontrol edilmeli; Muhasebe servisine yetkin olmayabilir.";
+  if (st === 409) return "Hepsiburada: sonuçlarda birden fazla para birimi var (409). Tarih aralığını daraltıp tekrar dene.";
+  if (err.response?.data) return `Hepsiburada hata (HTTP ${st}): ${JSON.stringify(err.response.data).slice(0, 300)}`;
+  return `Hepsiburada bağlantı hatası: ${err.message}`;
+}
+async function hbInvoicesHandler(req, res) {
+  if (!hbConfigured()) return res.status(400).json({ error: "Hepsiburada API bilgileri .env dosyasında eksik." });
+  const DAY = 86400000;
+  const today = new Date(Date.now() + 3 * 3600000).toISOString().slice(0, 10);
+  const to = /^\d{4}-\d{2}-\d{2}$/.test(req.query.to || "") ? req.query.to : today;
+  let from = /^\d{4}-\d{2}-\d{2}$/.test(req.query.from || "") ? req.query.from : new Date(Date.now() + 3 * 3600000 - 30 * DAY).toISOString().slice(0, 10);
+  let fromMs = Date.parse(from + "T00:00:00Z"), toMs = Date.parse(to + "T00:00:00Z");
+  if (!(toMs >= fromMs)) return res.status(400).json({ error: "Tarih aralığı geçersiz." });
+  if (toMs - fromMs > 92 * DAY) { fromMs = toMs - 92 * DAY; from = new Date(fromMs).toISOString().slice(0, 10); }
+  const host = process.env.HB_ENV === "test" ? "mpfinance-external-sit.hepsiburada.com" : "mpfinance-external.hepsiburada.com";
+  const url = `https://${host}/transactions/merchantid/${process.env.HB_MERCHANT_ID}`;
+  const hbAuth = hbAuthConfig();
+  const call = (params) => axios.get(url, { auth: hbAuth.auth, params, headers: { "User-Agent": hbAuth.userAgent, Accept: "application/json", "Content-Type": "application/json" }, timeout: 30000 });
+  const rows = []; let rawSample = null; let typeFilter = "InvoiceTransactions";
+  try {
+    for (let w = fromMs; w <= toMs; w += 31 * DAY) {
+      const wEnd = Math.min(w + 30 * DAY, toMs);
+      const base = { RecordDateStart: new Date(w).toISOString().slice(0, 10), RecordDateEnd: new Date(wEnd).toISOString().slice(0, 10) };
+      for (let off = 0; off < 20000; off += 100) {
+        let r;
+        try {
+          r = await call({ ...base, ...(typeFilter ? { TransactionTypes: typeFilter } : {}), Offset: off, Limit: 100 });
+        } catch (e) {
+          // InvoiceTransactions bu uçta kabul edilmezse tüm kayıtları çekip isInvoice ile süzeriz
+          if (typeFilter && e.response?.status === 400) { typeFilter = ""; off -= 100; continue; }
+          throw e;
+        }
+        const d = r.data;
+        const arr = Array.isArray(d) ? d : d?.items || d?.Items || d?.transactions || d?.Transactions || d?.data || d?.content || d?.records || [];
+        if (!rawSample && arr[0]) rawSample = arr[0];
+        for (const x of arr) rows.push(hbNormalizeFin(x));
+        if (arr.length < 100) break;
+      }
+    }
+  } catch (err) {
+    return res.status(502).json({ error: hbFinErr(err), partial: rows.length });
+  }
+  let out = rows;
+  if (!typeFilter && out.some((x) => typeof x.isInvoice === "boolean")) out = out.filter((x) => x.isInvoice !== false);
+  const seen = new Set();
+  out = out.filter((x) => { const k = x.id + "|" + x.type + "|" + x.date + "|" + x.debt + "|" + x.credit; if (seen.has(k)) return false; seen.add(k); return true; })
+    .sort((a, b) => (b.date || 0) - (a.date || 0));
+  res.json({ platform: "hb", from, to, rows: out, rawSample });
+}
+
+app.get("/api/platform-invoices", requireAuth, async (req, res) => {
+  const platform = String(req.query.platform || "ty");
+  if (platform === "hb") return hbInvoicesHandler(req, res);
+  if (platform !== "ty") return res.status(400).json({ error: "Bu platform için fatura listesi henüz bağlı değil (şimdilik Trendyol ve Hepsiburada)." });
+  if (!tyConfigured()) return res.status(400).json({ error: "Trendyol API bilgileri .env dosyasında eksik." });
+  const DAY = 86400000;
+  const to = /^\d{4}-\d{2}-\d{2}$/.test(req.query.to || "") ? req.query.to : new Date(Date.now() + 3 * 3600000).toISOString().slice(0, 10);
+  const from = /^\d{4}-\d{2}-\d{2}$/.test(req.query.from || "") ? req.query.from : new Date(Date.now() + 3 * 3600000 - 30 * DAY).toISOString().slice(0, 10);
+  let start = new Date(from + "T00:00:00+03:00").getTime(), end = new Date(to + "T23:59:59.999+03:00").getTime();
+  if (!(end > start)) return res.status(400).json({ error: "Tarih aralığı geçersiz." });
+  if (end - start > 93 * DAY) start = end - 93 * DAY; // en fazla ~3 ay
+  const rows = [];
+  try {
+    for (let w = start; w < end; w += 14 * DAY) {
+      const wEnd = Math.min(w + 14 * DAY - 1, end);
+      for (const type of TY_INBOUND_TYPES) {
+        for (let page = 0; page < 40; page++) {
+          const r = await tyFinanceGet("/otherfinancials", { transactionType: type, startDate: w, endDate: wEnd, page, size: 500 });
+          for (const x of r.data?.content || []) {
+            rows.push({
+              id: String(x.id ?? ""), kind: type, type: x.transactionType || type, date: x.transactionDate || null,
+              description: x.description || "", debt: Number(x.debt) || 0, credit: Number(x.credit) || 0,
+              receiptId: x.receiptId ?? null, orderNumber: x.orderNumber || "", paymentOrderId: x.paymentOrderId ?? null,
+              paymentDate: x.paymentDate || null, invoiceSerial: x.commissionInvoiceSerialNumber || "",
+            });
+          }
+          if (page + 1 >= (r.data?.totalPages || 1)) break;
+        }
+      }
+    }
+  } catch (err) {
+    return res.status(502).json({ error: tyFinanceErr(err), partial: rows.length });
+  }
+  const seen = new Set();
+  const out = rows.filter((x) => { const k = x.kind + ":" + x.id; if (seen.has(k)) return false; seen.add(k); return true; })
+    .sort((a, b) => (b.date || 0) - (a.date || 0));
+  res.json({ platform: "ty", from, to: new Date(end).toISOString().slice(0, 10) === to ? to : to, rows: out });
+});
+
+// Trendyol kargo faturasının kalemleri (invoiceSerialNumber = "Kargo Faturası" kaydının id'si)
+app.get("/api/platform-invoices/cargo-items", requireAuth, async (req, res) => {
+  const id = String(req.query.id || "").trim();
+  if (!/^[A-Za-z0-9_-]{1,40}$/.test(id)) return res.status(400).json({ error: "Geçersiz fatura no." });
+  if (!tyConfigured()) return res.status(400).json({ error: "Trendyol API bilgileri .env dosyasında eksik." });
+  try {
+    const items = [];
+    for (let page = 0; page < 40; page++) {
+      const r = await tyFinanceGet(`/cargo-invoice/${encodeURIComponent(id)}/items`, { page, size: 500 });
+      items.push(...(r.data?.content || []));
+      if (page + 1 >= (r.data?.totalPages || 1)) break;
+    }
+    res.json({ items });
+  } catch (err) {
+    res.status(502).json({ error: tyFinanceErr(err) });
+  }
+});
+
 app.get("/api/invoices", requireAuth, (req, res) => {
   const prov = invoiceProvider();
   res.json({ invoices: invoicedOrders, provider: prov, providerConfigured: prov === "birfatura" ? bfConfigured() : !!(process.env.LOGO_USER && process.env.LOGO_PASS), logoConfigured: !!(process.env.LOGO_USER && process.env.LOGO_PASS) });

@@ -189,6 +189,7 @@
       <div class="tabs">
         <div class="tab active" data-tab="orders" onclick="showTab('orders')">Siparişler</div>
         <div class="tab" data-tab="invoice" onclick="showTab('invoice')">Faturalar</div>
+        <div class="tab" data-tab="inbound" onclick="showTab('inbound')">Gelen Faturalar</div>
         <div class="tab" data-tab="stock" onclick="showTab('stock')">Stok</div>
         <div class="tab" data-tab="messages" onclick="showTab('messages')">Mesajlar <span class="badge fail" id="msgBadge" style="display:none;"></span></div>
         <div class="tab" data-tab="match" onclick="showTab('match')">Eşleştirme</div>
@@ -259,6 +260,25 @@
       </div>
       <div id="invGroups"></div>
       <div id="invEmpty" class="empty" style="display:none;">Bu filtrede sipariş yok.</div>
+    </div>
+
+    <!-- GELEN FATURALAR (pazaryerinin bana kestiği) -->
+    <div class="panel" id="panel-inbound">
+      <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:10px;">
+        <span class="muted">Platform:</span>
+        <select id="ibPlatform"><option value="ty">Trendyol</option><option value="hb">Hepsiburada</option></select>
+        <span class="muted">Tarih:</span>
+        <input type="date" id="ibFrom"> <span class="muted">–</span> <input type="date" id="ibTo">
+        <button onclick="ibLoad()">Faturaları getir</button>
+        <button class="ghost" onclick="ibCsv()">CSV indir</button>
+        <span class="muted" style="font-size:12px;">(en fazla ~3 ay; Trendyol Cari Hesap Ekstresi'nden, Hepsiburada Kayıt Bazlı Muhasebe Servisi'nden okunur; PDF vermezler — PDF'ler satıcı panellerinde)</span>
+      </div>
+      <div id="ibSummary" class="muted" style="margin-bottom:8px;"></div>
+      <div style="overflow-x:auto;"><table id="ibTable" style="display:none; width:100%;">
+        <thead><tr><th>Tarih</th><th>Fatura türü</th><th>Fatura/Kayıt no</th><th>Açıklama</th><th style="text-align:right;">Kesilen tutar (₺)</th><th style="text-align:right;">İade/iptal (₺)</th><th>Ödeme emri</th><th></th></tr></thead>
+        <tbody id="ibBody"></tbody>
+      </table></div>
+      <div id="ibEmpty" class="empty" style="display:none;">Bu tarih aralığında fatura kaydı yok.</div>
     </div>
 
     <!-- STOK -->
@@ -604,6 +624,7 @@ function showTab(name) {
   if (name === 'compete') { state.competeDirty = false; renderCompete(); }
   if (name === 'backup') { loadBackupStatus(); loadBackupList(); }
   if (name === 'invoice') loadInvoices();
+  if (name === 'inbound') ibInit();
   if (name === 'tynew') tnInit();
   if (name === 'recon') { reconInitSelect(); reconPoll(true); autoReconStatus(); }
 }
@@ -831,6 +852,69 @@ function platformMeta(id) {
 }
 
 
+
+/* ---------------- Gelen faturalar (pazaryerinin bana kestiği) ---------------- */
+let ibRows = [], ibPlat = 'ty';
+function ibInit() {
+  const f = document.getElementById('ibFrom'), t = document.getElementById('ibTo');
+  if (!t.value) t.value = new Date().toISOString().slice(0, 10);
+  if (!f.value) f.value = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
+}
+const ibMoney = n => Number(n).toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+async function ibLoad() {
+  ibInit();
+  const sum = document.getElementById('ibSummary');
+  sum.textContent = 'Faturalar çekiliyor… (uzun aralıkta birkaç dakika sürebilir)';
+  try {
+    const q = new URLSearchParams({ platform: document.getElementById('ibPlatform').value, from: document.getElementById('ibFrom').value, to: document.getElementById('ibTo').value });
+    const r = await fetch('/api/platform-invoices?' + q);
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { sum.textContent = ''; toast(d.error || 'Faturalar alınamadı.'); return; }
+    ibRows = d.rows || [];
+    ibPlat = d.platform || document.getElementById('ibPlatform').value;
+    if (d.rawSample) console.log('Hepsiburada ham örnek kayıt:', d.rawSample);
+    ibRender();
+  } catch (e) { sum.textContent = ''; toast('Faturalar alınamadı: ' + e.message); }
+}
+function ibRender() {
+  const body = document.getElementById('ibBody');
+  document.getElementById('ibTable').style.display = ibRows.length ? '' : 'none';
+  document.getElementById('ibEmpty').style.display = ibRows.length ? 'none' : 'block';
+  const tDebt = ibRows.reduce((a, x) => a + x.debt, 0), tCred = ibRows.reduce((a, x) => a + x.credit, 0);
+  document.getElementById('ibSummary').innerHTML = ibRows.length ? `<b>${ibRows.length}</b> kayıt · Kesilen toplam: <b>${ibMoney(tDebt)} ₺</b> · İade/iptal: <b>${ibMoney(tCred)} ₺</b> · Net: <b>${ibMoney(tDebt - tCred)} ₺</b>` : '';
+  body.innerHTML = ibRows.map((x, i) => `<tr>
+    <td>${escHtml(x.date ? new Date(x.date).toLocaleDateString('tr-TR') : '—')}</td>
+    <td>${escHtml(x.type)}</td>
+    <td style="font-family:monospace;">${escHtml(x.invoiceSerial || x.id)}</td>
+    <td>${escHtml(x.description)}</td>
+    <td style="text-align:right;">${x.debt ? ibMoney(x.debt) : ''}</td>
+    <td style="text-align:right;">${x.credit ? ibMoney(x.credit) : ''}</td>
+    <td>${escHtml(x.paymentOrderId ?? '')}</td>
+    <td>${ibPlat === 'ty' && /kargo fatura/i.test(x.type) ? `<button class="ghost small" onclick="ibCargo(${i})">Kalemler</button>` : ''}</td></tr>`).join('');
+}
+async function ibCargo(i) {
+  const x = ibRows[i];
+  try {
+    const r = await fetch('/api/platform-invoices/cargo-items?id=' + encodeURIComponent(x.id));
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { toast(d.error || 'Kalemler alınamadı.'); return; }
+    const items = d.items || [];
+    const tot = items.reduce((a, it) => a + (Number(it.amount) || 0), 0);
+    const w = window.open('', '_blank');
+    if (!w) { toast('Açılır pencere engellendi.'); return; }
+    w.document.write(`<title>Kargo faturası ${escHtml(x.id)}</title><body style="font-family:sans-serif;padding:16px"><h3>Kargo faturası ${escHtml(x.id)} — ${items.length} kalem, toplam ${ibMoney(tot)} ₺</h3><table border="1" cellpadding="5" style="border-collapse:collapse"><tr><th>Tür</th><th>Sipariş no</th><th>Paket no</th><th>Desi</th><th>Tutar (₺)</th></tr>${items.map(it => `<tr><td>${escHtml(it.shipmentPackageType)}</td><td>${escHtml(it.orderNumber)}</td><td>${escHtml(it.parcelUniqueId)}</td><td>${escHtml(it.desi)}</td><td style="text-align:right">${ibMoney(it.amount || 0)}</td></tr>`).join('')}</table></body>`);
+    w.document.close();
+  } catch (e) { toast('Kalemler alınamadı: ' + e.message); }
+}
+function ibCsv() {
+  if (!ibRows.length) { toast('Önce faturaları getir.'); return; }
+  const esc = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+  const lines = [['Tarih', 'Fatura türü', 'Fatura/Kayıt no', 'Açıklama', 'Kesilen tutar', 'İade/iptal', 'Ödeme emri'].map(esc).join(';')]
+    .concat(ibRows.map(x => [x.date ? new Date(x.date).toLocaleDateString('tr-TR') : '', x.type, x.invoiceSerial || x.id, x.description, x.debt, x.credit, x.paymentOrderId ?? ''].map(esc).join(';')));
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob(['\ufeff' + lines.join('\n')], { type: 'text/csv;charset=utf-8' }));
+  a.download = 'gelen-faturalar.csv'; a.click();
+}
 
 /* ---------------- Faturalar (platform bazlı) ---------------- */
 let invoicedMap = {};
