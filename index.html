@@ -189,7 +189,6 @@
       <div class="tabs">
         <div class="tab active" data-tab="orders" onclick="showTab('orders')">Siparişler</div>
         <div class="tab" data-tab="invoice" onclick="showTab('invoice')">Faturalar</div>
-        <div class="tab" data-tab="inbound" onclick="showTab('inbound')">Gelen Faturalar</div>
         <div class="tab" data-tab="stock" onclick="showTab('stock')">Stok</div>
         <div class="tab" data-tab="messages" onclick="showTab('messages')">Mesajlar <span class="badge fail" id="msgBadge" style="display:none;"></span></div>
         <div class="tab" data-tab="match" onclick="showTab('match')">Eşleştirme</div>
@@ -218,6 +217,15 @@
         <button class="ghost small" onclick="markAllPrinted()" title="Listedeki tüm siparişleri yazdırıldı olarak işaretler">Hepsini yazdırıldı say</button>
         <span class="muted" id="orderSelInfo"></span>
       </div>
+      <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:10px;">
+        <span class="muted">Tarih:</span>
+        <input type="date" id="ordFrom" onchange="rerenderOrders()"> <span class="muted">–</span> <input type="date" id="ordTo" onchange="rerenderOrders()">
+        <select id="ordPlat" onchange="rerenderOrders()"><option value="">Tüm platformlar</option></select>
+        <input type="text" id="ordQ" placeholder="Sipariş no, müşteri, ürün, telefon, şehir ara…" style="min-width:220px;" oninput="rerenderOrders()">
+        <button class="ghost small" onclick="ordClearFilters()">Filtreyi temizle</button>
+        <button class="small" id="ordBackfillBtn" onclick="ordBackfill()" title="Seçtiğin tarih aralığındaki eski siparişleri platformlardan çekip panele kaydeder (stok etkilenmez). Aralık uzunsa 62 günlük parçalar halinde çekilir.">Eski siparişleri getir</button>
+        <span class="muted" id="ordFilterInfo" style="font-size:12px;"></span>
+      </div>
       <table>
         <thead><tr>
           <th style="width:28px;"><input type="checkbox" id="orderSelAll" onchange="toggleAllOrders(this.checked)"></th><th>Platform</th><th>Sipariş No</th><th>Müşteri / Şehir</th><th>Ürünler</th><th>Tutar</th><th>Durum</th><th>Tarih</th><th></th>
@@ -232,6 +240,7 @@
       <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:10px;">
         <span class="muted">Tarih:</span>
         <input type="date" id="invFrom" onchange="renderInvoices()"> <span class="muted">–</span> <input type="date" id="invTo" onchange="renderInvoices()">
+        <input type="text" id="invQ" placeholder="Sipariş no, müşteri, ürün, fatura no ara…" style="min-width:240px;" oninput="renderInvoices()">
         <span class="muted">KDV %</span><input type="text" id="invVat" value="20" style="width:50px;" oninput="renderInvoices()">
         <label class="muted" style="display:flex; align-items:center; gap:5px; cursor:pointer;"><input type="checkbox" id="invHideDone" checked onchange="renderInvoices()"> Faturalananları gizle</label>
         <span id="invSelInfo" class="muted"></span>
@@ -256,36 +265,10 @@
           <option value="koctas">Koçtaş</option>
         </select>
         <button class="ghost" id="invBackfillBtn" onclick="invBackfill()">Yukarıdaki tarih aralığındaki siparişleri çek</button>
-        <button class="ghost" id="invOldBtn" onclick="invFetchOld()" title="Seçili platform için son 60 günün siparişlerini çeker; tarih kutularını da son 60 güne ayarlar">Son 60 günün eski siparişlerini getir</button>
         <span class="muted" style="font-size:12px;">(en fazla 62 gün; stok düşülmez)</span>
       </div>
       <div id="invGroups"></div>
       <div id="invEmpty" class="empty" style="display:none;">Bu filtrede sipariş yok.</div>
-    </div>
-
-    <!-- GELEN FATURALAR (pazaryerinin bana kestiği) -->
-    <div class="panel" id="panel-inbound">
-      <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:10px;">
-        <span class="muted">Platform:</span>
-        <select id="ibPlatform"><option value="all">Tümü (hepsi bir arada)</option><option value="ty">Trendyol</option><option value="hb">Hepsiburada</option></select>
-        <span class="muted">Tarih:</span>
-        <input type="date" id="ibFrom"> <span class="muted">–</span> <input type="date" id="ibTo">
-        <button onclick="ibLoad()">Faturaları getir</button>
-        <input type="text" id="ibQ" placeholder="Ara: tür, açıklama, fatura no…" style="width:200px;" oninput="ibRender()">
-        <label class="muted" style="display:flex; align-items:center; gap:5px; cursor:pointer;" title="Aynı fatura numarasına sahip kayıtları tek satırda toplar"><input type="checkbox" id="ibMerge" checked onchange="ibSel.clear(); ibRender()"> Aynı numaralıları birleştir</label>
-        <span id="ibSelInfo" class="muted"></span>
-      </div>
-      <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:12px;">
-        <button class="ghost" onclick="ibPrint()" title="Seçili kayıtları, seçim yoksa listelenenlerin hepsini platformlara göre gruplayıp yazdırır">Yazdır / PDF kaydet (seçilen / listelenen)</button>
-        <button class="ghost" onclick="ibViewSelected()" title="Seçili faturaları, her fatura ayrı sayfada olacak şekilde PDF olarak görüntüler (seçim yoksa listelenenlerin ilk 40'ı)">Tek tek PDF görüntüle (seçilen)</button>
-        <button class="ghost" onclick="ibCsv()">CSV indir (seçilen / listelenen)</button>
-        <button class="ghost" onclick="ibSelectAll(true)">Listelenenlerin hepsini seç</button>
-        <button class="ghost" onclick="ibSelectAll(false)">Seçimi temizle</button>
-        <span class="muted" style="font-size:12px;">(en fazla ~3 ay · Trendyol ve Hepsiburada muhasebe servislerinden okunur, PDF vermezler · N11, Çiçeksepeti ve Koçtaş için API servisi henüz yok)</span>
-      </div>
-      <div id="ibSummary" class="muted" style="margin-bottom:10px;"></div>
-      <div id="ibGroups"></div>
-      <div id="ibEmpty" class="empty" style="display:none;">Bu tarih aralığında fatura kaydı yok.</div>
     </div>
 
     <!-- STOK -->
@@ -299,16 +282,8 @@
           <option value="code-desc">Ana ürün koduna göre Z-A</option>
           <option value="stock-desc">Merkezi stok: çoktan aza</option>
           <option value="stock-asc">Merkezi stok: azdan çoğa</option>
-          <option value="price-desc">Fiyat: çoktan aza</option>
-          <option value="price-asc">Fiyat: azdan çoğa</option>
           <option value="category-asc">Kategoriye göre</option>
         </select>
-        <input type="number" id="stockMin" min="0" placeholder="Min stok" title="Merkezi stoğu bu sayı ve üzeri olan ürünleri gösterir (örn. 1 → stokta olanlar)" style="width:90px;" oninput="stockSearchInput()">
-        <input type="number" id="stockMax" min="0" placeholder="Maks stok" title="Merkezi stoğu bu sayı ve altı olan ürünleri gösterir" style="width:90px;" oninput="stockSearchInput()">
-        <input type="number" id="priceMin" min="0" step="0.01" placeholder="Min fiyat" title="Fiyatı bu tutar ve üzeri olan ürünleri gösterir" style="width:90px;" oninput="stockSearchInput()">
-        <input type="number" id="priceMax" min="0" step="0.01" placeholder="Maks fiyat" title="Fiyatı bu tutar ve altı olan ürünleri gösterir" style="width:90px;" oninput="stockSearchInput()">
-        <button class="ghost small" onclick="stockInstock()" title="Stok adedi 1 ve üzeri olanları göster, fiyatı çoktan aza sırala">Stokta olanlar · pahalıdan ucuza</button>
-        <button class="ghost small" onclick="stockClearFilters()" title="Stok/fiyat filtrelerini temizle">Filtreleri temizle</button>
         <input type="text" id="stockLetters" placeholder="Baş harf: M, K" title="Adı bu harf(ler) veya kelime(ler)le başlayan ürünleri gösterir. Birden fazla için virgül veya boşluk kullan (örn. M, K)" style="width:110px;" oninput="stockSearchInput()">
         <button class="ghost small" id="selModeBtn" onclick="toggleSelectMode()" title="Ürünleri işaretleyip toplu fiyat değiştirmek ya da silmek için">Ürün seç</button>
         <span id="selTools" style="display:none; align-items:center; gap:6px;">
@@ -631,7 +606,6 @@ function showTab(name) {
   if (name === 'compete') { state.competeDirty = false; renderCompete(); }
   if (name === 'backup') { loadBackupStatus(); loadBackupList(); }
   if (name === 'invoice') loadInvoices();
-  if (name === 'inbound') ibInit();
   if (name === 'tynew') tnInit();
   if (name === 'recon') { reconInitSelect(); reconPoll(true); autoReconStatus(); }
 }
@@ -860,236 +834,6 @@ function platformMeta(id) {
 
 
 
-/* ---------------- Gelen faturalar (pazaryerinin bana kestiği) ---------------- */
-let ibData = {};            // { pid: { rows: [...], error: '' } }
-const ibSel = new Set();
-const ibMoney = n => Number(n).toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-const ibKey = x => x.mk || [x.platform, x.kind, x.id, x.date, x.debt, x.credit].join('|');
-function ibInit() {
-  const f = document.getElementById('ibFrom'), t = document.getElementById('ibTo');
-  if (!t.value) t.value = new Date().toISOString().slice(0, 10);
-  if (!f.value) f.value = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
-}
-async function ibLoad() {
-  ibInit();
-  const sum = document.getElementById('ibSummary');
-  const sel = document.getElementById('ibPlatform').value;
-  const pids = sel === 'all' ? ['ty', 'hb'] : [sel];
-  sum.textContent = 'Faturalar çekiliyor… (uzun aralıkta birkaç dakika sürebilir)';
-  const from = document.getElementById('ibFrom').value, to = document.getElementById('ibTo').value;
-  const results = await Promise.all(pids.map(async pid => {
-    try {
-      const r = await fetch('/api/platform-invoices?' + new URLSearchParams({ platform: pid, from, to }));
-      const d = await r.json().catch(() => ({}));
-      if (!r.ok) return [pid, { rows: [], error: d.error || ('Hata (HTTP ' + r.status + ')') }];
-      if (d.rawSample) console.log('Hepsiburada ham örnek kayıt:', d.rawSample);
-      return [pid, { rows: (d.rows || []).map(x => ({ ...x, platform: pid })), error: '' }];
-    } catch (e) { return [pid, { rows: [], error: 'Bağlantı hatası: ' + e.message }]; }
-  }));
-  ibData = {}; results.forEach(([pid, v]) => ibData[pid] = v);
-  ibSel.clear();
-  ibRender();
-}
-// Aynı fatura numarasına sahip kayıtları (platform içinde) tek satırda toplar; numarası olmayanlar birleşmez.
-function ibMergeRows(rows, pid) {
-  const map = new Map(), out = [];
-  rows.forEach(x => {
-    const no = String(x.invoiceSerial || x.id || '').trim();
-    if (!no) { out.push({ ...x, n: 1 }); return; }
-    let m = map.get(no);
-    if (!m) {
-      m = { ...x, debt: 0, credit: 0, n: 0, mk: 'm|' + pid + '|' + no, invoiceSerial: no, _t: new Set(), _d: new Set(), _o: new Set(), _l: [] };
-      map.set(no, m); out.push(m);
-    }
-    m.n++; m.debt += x.debt; m.credit += x.credit; m._l.push(x);
-    if ((x.date || 0) > (m.date || 0)) m.date = x.date;
-    if (x.type) m._t.add(x.type);
-    if (x.description) m._d.add(x.description);
-    if (x.orderNumber) m._o.add(x.orderNumber);
-  });
-  out.forEach(m => {
-    if (!m._t) return;
-    m.debt = Math.round(m.debt * 100) / 100; m.credit = Math.round(m.credit * 100) / 100;
-    m.type = [...m._t].join(', ');
-    const d = [...m._d];
-    m.description = d.slice(0, 3).join('; ') + (d.length > 3 ? ` (+${d.length - 3})` : '');
-    m.orderNumber = m._o.size > 1 ? m._o.size + ' sipariş' : ([...m._o][0] || '');
-    m.lines = m._l; delete m._t; delete m._d; delete m._o; delete m._l;
-  });
-  return out.sort((a, b) => (b.date || 0) - (a.date || 0));
-}
-function ibVisible() {
-  const q = (document.getElementById('ibQ').value || '').trim().toLocaleLowerCase('tr');
-  const merge = document.getElementById('ibMerge') ? document.getElementById('ibMerge').checked : true;
-  const out = {};
-  Object.keys(ibData).forEach(pid => {
-    out[pid] = (merge ? ibMergeRows(ibData[pid].rows, pid) : ibData[pid].rows).filter(x => !q || [x.type, x.description, x.invoiceSerial, x.id, x.orderNumber].join(' ').toLocaleLowerCase('tr').includes(q));
-  });
-  return out;
-}
-function ibTotals(rows) {
-  const debt = rows.reduce((a, x) => a + x.debt, 0), credit = rows.reduce((a, x) => a + x.credit, 0);
-  return { debt, credit, net: debt - credit };
-}
-function ibRender() {
-  const vis = ibVisible(), pids = Object.keys(vis);
-  const all = pids.flatMap(p => vis[p]);
-  const box = document.getElementById('ibGroups');
-  document.getElementById('ibEmpty').style.display = (pids.length && !all.length && !pids.some(p => ibData[p].error)) ? 'block' : 'none';
-  if (!pids.length) { box.innerHTML = ''; return; }
-  const g = ibTotals(all);
-  document.getElementById('ibSummary').innerHTML = `<b>${all.length}</b> kayıt · Kesilen toplam: <b>${ibMoney(g.debt)} ₺</b> · İade/iptal: <b>${ibMoney(g.credit)} ₺</b> · Net: <b>${ibMoney(g.net)} ₺</b>`;
-  box.innerHTML = pids.map(pid => {
-    const pm = platformMeta(pid), rows = vis[pid], t = ibTotals(rows), err = ibData[pid].error;
-    const allOn = rows.length && rows.every(x => ibSel.has(ibKey(x)));
-    return `<div style="border:1px solid var(--border); border-radius:8px; margin-bottom:14px; overflow:hidden;">
-      <div style="display:flex; flex-wrap:wrap; gap:14px; align-items:center; padding:8px 12px; background:rgba(128,128,128,.08);">
-        <label style="display:flex; align-items:center; gap:6px; cursor:pointer;"><input type="checkbox" ${allOn ? 'checked' : ''} onchange="ibToggleGroup('${escAttr(pid)}', this.checked)"> <b style="color:${pm.color}; font-size:15px;">${escHtml(pm.name)}</b></label>
-        <span class="muted">${rows.length} kayıt</span>
-        <span>Kesilen: <b>${ibMoney(t.debt)} ₺</b></span><span>İade/iptal: <b>${ibMoney(t.credit)} ₺</b></span><span>Net: <b>${ibMoney(t.net)} ₺</b></span>
-        ${err ? `<span class="badge fail" title="${escAttr(err)}">Alınamadı</span>` : ''}
-      </div>
-      ${err ? `<div style="padding:8px 12px; color:var(--danger); font-size:13px;">${escHtml(err)}</div>` : ''}
-      ${rows.length ? `<div style="overflow-x:auto;"><table style="width:100%;"><tbody>${rows.map(x => `<tr>
-        <td style="width:28px;"><input type="checkbox" ${ibSel.has(ibKey(x)) ? 'checked' : ''} onchange="ibToggle('${escAttr(ibKey(x))}', this.checked)"></td>
-        <td class="muted">${escHtml(x.date ? new Date(x.date).toLocaleDateString('tr-TR') : '—')}</td>
-        <td>${escHtml(x.type)}</td>
-        <td style="font-family:monospace;">${escHtml(x.invoiceSerial || x.id)}${x.n > 1 ? ' <span class="muted" title="Bu numaralı ' + x.n + ' kayıt birleştirildi">×' + x.n + '</span>' : ''}</td>
-        <td>${escHtml(x.description)}</td>
-        <td class="muted">${escHtml(x.orderNumber || x.paymentOrderId || '')}</td>
-        <td style="text-align:right;">${x.debt ? ibMoney(x.debt) + ' ₺' : ''}</td>
-        <td style="text-align:right;">${x.credit ? '−' + ibMoney(x.credit) + ' ₺' : ''}</td>
-        <td style="white-space:nowrap;"><button class="ghost small" title="Bu faturayı PDF olarak görüntüle / kaydet" onclick="ibViewOne('${escAttr(ibKey(x))}')">PDF</button> ${pid === 'ty' && /kargo fatura/i.test(x.type) ? `<button class="ghost small" onclick="ibCargo('${escAttr(x.id)}')">Kalemler</button>` : ''}</td></tr>`).join('')}</tbody></table></div>` : ''}
-    </div>`;
-  }).join('');
-  document.getElementById('ibSelInfo').textContent = ibSel.size ? ibSel.size + ' kayıt seçili' : '';
-}
-function ibToggle(k, on) { on ? ibSel.add(k) : ibSel.delete(k); ibRender(); }
-function ibToggleGroup(pid, on) { (ibVisible()[pid] || []).forEach(x => on ? ibSel.add(ibKey(x)) : ibSel.delete(ibKey(x))); ibRender(); }
-function ibSelectAll(on) { const v = ibVisible(); Object.keys(v).forEach(p => v[p].forEach(x => on ? ibSel.add(ibKey(x)) : ibSel.delete(ibKey(x)))); ibRender(); }
-// Seçili kayıtlar (seçim yoksa listelenenlerin hepsi), platform sırasıyla gruplu
-function ibPicked() {
-  const v = ibVisible(), out = [];
-  Object.keys(v).forEach(pid => {
-    const rows = ibSel.size ? v[pid].filter(x => ibSel.has(ibKey(x))) : v[pid];
-    if (rows.length) out.push([pid, rows]);
-  });
-  return out;
-}
-function ibPrint() {
-  const groups = ibPicked();
-  if (!groups.length) { toast('Önce faturaları getir.'); return; }
-  const f = document.getElementById('ibFrom').value, t = document.getElementById('ibTo').value;
-  const all = groups.flatMap(([, r]) => r), gt = ibTotals(all);
-  const tbl = groups.map(([pid, rows]) => {
-    const pm = platformMeta(pid), tt = ibTotals(rows);
-    return `<h2>${escHtml(pm.name)}</h2><table><thead><tr><th>Tarih</th><th>Fatura türü</th><th>Fatura/Kayıt no</th><th>Açıklama</th><th>Sipariş/Ödeme</th><th class="r">Kesilen (₺)</th><th class="r">İade/iptal (₺)</th></tr></thead><tbody>${rows.map(x => `<tr><td>${escHtml(x.date ? new Date(x.date).toLocaleDateString('tr-TR') : '')}</td><td>${escHtml(x.type)}</td><td class="m">${escHtml(x.invoiceSerial || x.id)}${x.n > 1 ? ' (' + x.n + ' kalem)' : ''}</td><td>${escHtml(x.description)}</td><td>${escHtml(x.orderNumber || x.paymentOrderId || '')}</td><td class="r">${x.debt ? ibMoney(x.debt) : ''}</td><td class="r">${x.credit ? ibMoney(x.credit) : ''}</td></tr>`).join('')}<tr class="tot"><td colspan="5">${escHtml(pm.name)} toplam (${rows.length} kayıt)</td><td class="r">${ibMoney(tt.debt)}</td><td class="r">${ibMoney(tt.credit)}</td></tr></tbody></table>`;
-  }).join('');
-  const w = window.open('', '_blank');
-  if (!w) { toast('Açılır pencere engellendi; tarayıcıda bu site için izin ver.'); return; }
-  w.document.write(`<!doctype html><html lang="tr"><head><meta charset="utf-8"><title>Gelen faturalar ${escHtml(f)} – ${escHtml(t)}</title><style>
-    body{font-family:Arial,Helvetica,sans-serif;font-size:12px;color:#000;margin:18px}
-    h1{font-size:18px;margin:0 0 4px} h2{font-size:15px;margin:18px 0 6px;border-bottom:2px solid #000;padding-bottom:3px}
-    .sub{color:#444;margin-bottom:6px} table{width:100%;border-collapse:collapse;margin-bottom:8px}
-    th,td{border:1px solid #999;padding:4px 6px;text-align:left;vertical-align:top} th{background:#eee}
-    .r{text-align:right;white-space:nowrap} .m{font-family:monospace} .tot td{font-weight:bold;background:#f5f5f5}
-    .grand{margin-top:14px;font-size:14px;font-weight:bold} tr{page-break-inside:avoid} thead{display:table-header-group}
-    @media print{body{margin:8mm}}</style></head><body>
-    <h1>Pazaryerlerinin kestiği faturalar</h1><div class="sub">${escHtml(f)} – ${escHtml(t)} · ${all.length} kayıt${ibSel.size ? ' (seçilenler)' : ''}</div>
-    ${tbl}
-    <div class="grand">Genel toplam — Kesilen: ${ibMoney(gt.debt)} ₺ · İade/iptal: ${ibMoney(gt.credit)} ₺ · Net: ${ibMoney(gt.net)} ₺</div>
-    <script>window.onload=function(){setTimeout(function(){window.print();},300);}<\/script></body></html>`);
-  w.document.close();
-}
-// ---- Tek fatura belgesi (PDF olarak görüntüle / kaydet) ----
-// Resmi e-fatura PDF'i değil: platformların muhasebe servisinden gelen kayıtlardan üretilen fatura dökümüdür.
-function ibFindRow(k) { return Object.values(ibVisible()).flat().find(x => ibKey(x) === k); }
-function ibInvoicePage(x, cargo) {
-  const pm = platformMeta(x.platform), lines = x.lines && x.lines.length ? x.lines : [x];
-  const fd = d => d ? new Date(d).toLocaleDateString('tr-TR') : '';
-  const lineRows = lines.slice().sort((a, b) => (b.date || 0) - (a.date || 0)).map(l => `<tr><td>${escHtml(fd(l.date))}</td><td>${escHtml(l.type)}</td><td>${escHtml(l.description)}</td><td>${escHtml(l.orderNumber || '')}</td><td class="r">${l.debt ? ibMoney(l.debt) : ''}</td><td class="r">${l.credit ? ibMoney(l.credit) : ''}</td></tr>`).join('');
-  const cargoRows = cargo && cargo.length ? `<h3>Kargo kalemleri (${cargo.length})</h3><table><thead><tr><th>Tür</th><th>Sipariş no</th><th>Paket no</th><th>Desi</th><th class="r">Tutar (₺)</th></tr></thead><tbody>${cargo.map(it => `<tr><td>${escHtml(it.shipmentPackageType)}</td><td>${escHtml(it.orderNumber)}</td><td>${escHtml(it.parcelUniqueId)}</td><td>${escHtml(it.desi)}</td><td class="r">${ibMoney(it.amount || 0)}</td></tr>`).join('')}<tr class="tot"><td colspan="4">Toplam</td><td class="r">${ibMoney(cargo.reduce((a, it) => a + (Number(it.amount) || 0), 0))}</td></tr></tbody></table>` : '';
-  return `<section class="page">
-    <div class="plat">${escHtml(pm.name)}</div>
-    <h1>Fatura kaydı</h1>
-    <table class="head"><tr><td>Fatura / kayıt no</td><td class="m"><b>${escHtml(x.invoiceSerial || x.id)}</b></td><td>Tarih</td><td>${escHtml(fd(x.date))}</td></tr>
-    <tr><td>Fatura türü</td><td colspan="3">${escHtml(x.type)}</td></tr>
-    ${x.description ? `<tr><td>Açıklama</td><td colspan="3">${escHtml(x.description)}</td></tr>` : ''}
-    <tr><td>Kesilen tutar</td><td><b>${ibMoney(x.debt)} ₺</b></td><td>İade / iptal</td><td><b>${ibMoney(x.credit)} ₺</b></td></tr>
-    <tr><td>Net</td><td colspan="3"><b>${ibMoney(x.debt - x.credit)} ₺</b></td></tr></table>
-    <h3>Kayıt satırları (${lines.length})</h3>
-    <table><thead><tr><th>Tarih</th><th>Tür</th><th>Açıklama</th><th>Sipariş no</th><th class="r">Kesilen (₺)</th><th class="r">İade/iptal (₺)</th></tr></thead><tbody>${lineRows}</tbody></table>
-    ${cargoRows}
-    <p class="note">Bu belge, ${escHtml(pm.name)} muhasebe servisinden alınan kayıtlardan panel tarafından üretilmiş bir fatura dökümüdür; resmi e-fatura PDF'i değildir. Resmi fatura belgesi için ${escHtml(pm.name)} satıcı panelini kullanın.</p>
-  </section>`;
-}
-async function ibViewInvoices(list) {
-  if (!list.length) { toast('Görüntülenecek fatura yok.'); return; }
-  const w = window.open('', '_blank');
-  if (!w) { toast('Açılır pencere engellendi; tarayıcıda bu site için izin ver.'); return; }
-  w.document.write('<body style="font-family:sans-serif;padding:20px">Fatura belgeleri hazırlanıyor…</body>');
-  const pages = [];
-  let cargoCalls = 0;
-  for (const x of list) {
-    let cargo = null;
-    if (x.platform === 'ty' && /kargo fatura/i.test(x.type) && cargoCalls < 15) {
-      cargoCalls++;
-      try {
-        const r = await fetch('/api/platform-invoices/cargo-items?id=' + encodeURIComponent(x.id));
-        const d = await r.json().catch(() => ({}));
-        if (r.ok) cargo = d.items || [];
-      } catch (e) {}
-    }
-    pages.push(ibInvoicePage(x, cargo));
-  }
-  w.document.open();
-  w.document.write(`<!doctype html><html lang="tr"><head><meta charset="utf-8"><title>Fatura kaydı${list.length === 1 ? ' ' + escHtml(list[0].invoiceSerial || list[0].id) : 'ları'}</title><style>
-    body{font-family:Arial,Helvetica,sans-serif;font-size:12px;color:#000;margin:0;background:#eee}
-    .bar{position:sticky;top:0;background:#222;color:#fff;padding:8px 16px;display:flex;gap:12px;align-items:center}
-    .bar button{padding:6px 14px;font-size:13px;cursor:pointer}
-    .page{background:#fff;max-width:820px;margin:14px auto;padding:26px 30px;box-shadow:0 1px 6px rgba(0,0,0,.25);page-break-after:always}
-    .page:last-child{page-break-after:auto}
-    .plat{font-size:12px;color:#555;text-transform:uppercase;letter-spacing:1px} h1{font-size:20px;margin:2px 0 12px}
-    h3{font-size:13px;margin:16px 0 6px} table{width:100%;border-collapse:collapse;margin-bottom:6px}
-    th,td{border:1px solid #999;padding:4px 6px;text-align:left;vertical-align:top} th{background:#eee}
-    .head td:nth-child(odd){background:#f3f3f3;width:18%} .r{text-align:right;white-space:nowrap} .m{font-family:monospace}
-    .tot td{font-weight:bold;background:#f5f5f5} .note{margin-top:18px;font-size:11px;color:#555}
-    @media print{body{background:#fff}.bar{display:none}.page{box-shadow:none;margin:0;padding:8mm 6mm;max-width:none}}</style></head><body>
-    <div class="bar"><button onclick="window.print()">Yazdır / PDF olarak kaydet</button><span>${list.length} fatura belgesi · yazdırma ekranında hedef olarak “PDF olarak kaydet”i seç</span></div>
-    ${pages.join('')}</body></html>`);
-  w.document.close();
-}
-function ibViewOne(k) { const x = ibFindRow(k); if (x) ibViewInvoices([x]); }
-function ibViewSelected() {
-  const picked = ibPicked().flatMap(([, rows]) => rows);
-  if (!picked.length) { toast('Önce faturaları getir.'); return; }
-  if (picked.length > 40) toast('Tek seferde en fazla 40 fatura görüntülenir; ilk 40 alınıyor. Seçimi daraltabilirsin.');
-  ibViewInvoices(picked.slice(0, 40));
-}
-async function ibCargo(id) {
-  try {
-    const r = await fetch('/api/platform-invoices/cargo-items?id=' + encodeURIComponent(id));
-    const d = await r.json().catch(() => ({}));
-    if (!r.ok) { toast(d.error || 'Kalemler alınamadı.'); return; }
-    const items = d.items || [];
-    const tot = items.reduce((a, it) => a + (Number(it.amount) || 0), 0);
-    const w = window.open('', '_blank');
-    if (!w) { toast('Açılır pencere engellendi.'); return; }
-    w.document.write(`<title>Kargo faturası ${escHtml(id)}</title><body style="font-family:sans-serif;padding:16px"><h3>Kargo faturası ${escHtml(id)} — ${items.length} kalem, toplam ${ibMoney(tot)} ₺</h3><table border="1" cellpadding="5" style="border-collapse:collapse"><tr><th>Tür</th><th>Sipariş no</th><th>Paket no</th><th>Desi</th><th>Tutar (₺)</th></tr>${items.map(it => `<tr><td>${escHtml(it.shipmentPackageType)}</td><td>${escHtml(it.orderNumber)}</td><td>${escHtml(it.parcelUniqueId)}</td><td>${escHtml(it.desi)}</td><td style="text-align:right">${ibMoney(it.amount || 0)}</td></tr>`).join('')}</table></body>`);
-    w.document.close();
-  } catch (e) { toast('Kalemler alınamadı: ' + e.message); }
-}
-function ibCsv() {
-  const groups = ibPicked();
-  if (!groups.length) { toast('Önce faturaları getir.'); return; }
-  const q = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
-  const lines = [['Platform', 'Tarih', 'Fatura türü', 'Fatura/Kayıt no', 'Kalem sayısı', 'Açıklama', 'Sipariş no', 'Kesilen tutar', 'İade/iptal'].map(q).join(';')];
-  groups.forEach(([pid, rows]) => rows.forEach(x => lines.push([platformMeta(pid).name, x.date ? new Date(x.date).toLocaleDateString('tr-TR') : '', x.type, x.invoiceSerial || x.id, x.n || 1, x.description, x.orderNumber || '', String(x.debt).replace('.', ','), String(x.credit).replace('.', ',')].map(q).join(';'))));
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' }));
-  a.download = 'gelen-faturalar.csv'; a.click();
-}
-
 /* ---------------- Faturalar (platform bazlı) ---------------- */
 let invoicedMap = {};
 let invProvider = 'logo';
@@ -1106,18 +850,20 @@ async function loadInvoices() {
 }
 function invVatRate() { const v = parseFloat(String(document.getElementById('invVat').value).replace(',', '.')); return v >= 0 && v <= 100 ? v : 20; }
 function invOrders() {
-  // Canlı siparişler + pencereden çıkmış ama görülmüş (arşiv) siparişler
-  const live = (window.__ordersData && window.__ordersData.orders) || [];
-  const have = new Set(live.map(orderKey));
-  const arch = ((window.__ordersData && window.__ordersData.archivedOrders) || []).filter(o => !have.has(orderKey(o)));
-  const all = live.concat(arch);
+  const all = (window.__ordersData && window.__ordersData.orders) || [];
   const f = document.getElementById('invFrom').value, t = document.getElementById('invTo').value;
   const from = f ? new Date(f + 'T00:00:00').getTime() : -Infinity, to = t ? new Date(t + 'T23:59:59').getTime() : Infinity;
-  const hide = document.getElementById('invHideDone').checked;
+  const q = (document.getElementById('invQ')?.value || '').trim().toLocaleLowerCase('tr');
+  const hide = document.getElementById('invHideDone').checked && !q; // arama açıkken faturalananlar da bulunur
   return all.filter(o => {
     const d = o.date ? new Date(o.date).getTime() : NaN;
     if (!isNaN(d) && (d < from || d > to)) return false;
     if (isNaN(d) && (f || t)) return false;
+    if (q) {
+      const inv = invoicedMap[orderKey(o)];
+      const hay = orderHaystack(o) + ' ' + (inv ? JSON.stringify(inv).toLocaleLowerCase('tr') : '');
+      if (!hay.includes(q)) return false;
+    }
     return !(hide && invoicedMap[orderKey(o)]);
   });
 }
@@ -1141,7 +887,7 @@ function renderInvoices() {
       <table><tbody>${g.map(o => {
         const k = orderKey(o), inv = invoicedMap[k];
         return `<tr><td style="width:28px;"><input type="checkbox" ${invSel.has(k) ? 'checked' : ''} onchange="invToggle('${escAttr(k)}', this.checked)"></td>
-          <td>${escHtml(String(o.orderNumber))}${o.archived ? ' <span class="badge" title="Bu sipariş otomatik çekim penceresinden çıktı; durumu en son görüldüğü haliyle gösteriliyor (sonradan iptal/iade olmuş olabilir)">arşiv</span>' : ''}</td><td>${escHtml(o.customer || '')}${o.city ? ' <span class="muted">/ ' + escHtml(o.city) + '</span>' : ''}</td>
+          <td>${escHtml(String(o.orderNumber))}</td><td>${escHtml(o.customer || '')}${o.city ? ' <span class="muted">/ ' + escHtml(o.city) + '</span>' : ''}</td>
           <td style="text-align:right;">${money(o.amount || 0)} ₺</td>
           <td class="muted">${o.date ? new Date(o.date).toLocaleDateString('tr-TR') : ''}</td>
           <td>${inv ? `<span class="badge ok">Faturalandı${inv.no ? ' · ' + escHtml(inv.no) : ''}</span>${inv.demo ? ' <span class="badge">TEST</span>' : ''} ${((inv.by === 'logo' || inv.by === 'birfatura') && inv.uuid) ? ' <a href="/api/invoices/pdf?key=' + escAttr(encodeURIComponent(k)) + '" target="_blank" rel="noopener" style="font-size:12px;">PDF indir</a>' : ''}${inv.code ? ' <span class="muted" title="' + escAttr(inv.description || '') + '">GİB: ' + inv.code + '</span>' : ''}` : '<span class="muted">—</span>'}</td></tr>`;
@@ -1196,13 +942,6 @@ async function invStatus() {
   if (d.invoices) invoicedMap = d.invoices;
   toast(r.ok ? 'Durumlar güncellendi.' : (d.error || 'Durum alınamadı.'));
   renderInvoices();
-}
-function invFetchOld() {
-  const d = n => new Date(Date.now() - n * 86400000 - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
-  document.getElementById('invFrom').value = d(60);
-  document.getElementById('invTo').value = d(0);
-  document.getElementById('invHideDone').checked = true;
-  invBackfill();
 }
 async function invBackfill() {
   const f = document.getElementById('invFrom').value, t = document.getElementById('invTo').value;
@@ -1327,6 +1066,61 @@ async function loadPrinted() {
   } catch (e) {}
 }
 function rerenderOrders() { if (window.__ordersData) renderOrders(window.__ordersData); }
+function orderHaystack(o) {
+  const ls = (o.lines || []).map(l => (l.name || '') + ' ' + (l.barcode || '') + ' ' + (l.sku || '')).join(' ');
+  return [o.orderNumber, o.customer, o.productSummary, o.city, o.phone, o.address, o.email, o.cargo, o.trackingNumber, ls].filter(Boolean).join(' ').toLocaleLowerCase('tr');
+}
+function ordFilter() {
+  const fv = document.getElementById('ordFrom')?.value, tv = document.getElementById('ordTo')?.value;
+  const from = fv ? new Date(fv + 'T00:00:00').getTime() : 0, to = tv ? new Date(tv + 'T23:59:59').getTime() : 0;
+  const plat = document.getElementById('ordPlat')?.value || '';
+  const q = (document.getElementById('ordQ')?.value || '').trim().toLocaleLowerCase('tr');
+  return { from, to, plat, q, active: !!(from || to || plat || q) };
+}
+function ordClearFilters() {
+  ['ordFrom', 'ordTo', 'ordQ'].forEach(id => { const e = document.getElementById(id); if (e) e.value = ''; });
+  const ps = document.getElementById('ordPlat'); if (ps) ps.value = '';
+  rerenderOrders();
+}
+async function ordBackfill() {
+  const fv = document.getElementById('ordFrom').value, tv = document.getElementById('ordTo').value;
+  if (!fv || !tv) { toast('Önce yukarıdan başlangıç ve bitiş tarihini seç.'); return; }
+  const from = new Date(fv + 'T00:00:00').getTime(), to = new Date(tv + 'T00:00:00').getTime();
+  if (!(from <= to)) { toast('Başlangıç tarihi bitişten sonra olamaz.'); return; }
+  const days = Math.round((to - from) / 86400000) + 1;
+  if (days > 400) { toast('Tek seferde en fazla 400 gün çekilebilir.'); return; }
+  const names = { hb: 'Hepsiburada', ty: 'Trendyol', n11: 'N11', cs: 'Çiçeksepeti', koctas: 'Koçtaş' };
+  const sel = document.getElementById('ordPlat').value;
+  const plats = (sel && names[sel]) ? [sel] : state.platforms.filter(p => p.configured && names[p.id]).map(p => p.id);
+  if (!plats.length) { toast('Çekilecek platform yok.'); return; }
+  const chunks = [];
+  for (let st = from; st <= to; st += 62 * 86400000) chunks.push([st, Math.min(st + 61 * 86400000, to)]);
+  const dstr = ms => { const d = new Date(ms); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
+  if (!confirm(`${fv} – ${tv} (${days} gün) arasındaki eski siparişler ${plats.map(p => names[p]).join(', ')} için çekilecek (${plats.length * chunks.length} istek, birkaç dakika sürebilir). Stok etkilenmez. Devam edilsin mi?`)) return;
+  const btn = document.getElementById('ordBackfillBtn'), orig = btn.textContent;
+  btn.disabled = true;
+  const msgs = []; let n = 0;
+  try {
+    for (const p of plats) {
+      let added = 0, fetched = 0, warn = '';
+      for (const [a, b] of chunks) {
+        btn.textContent = `Çekiliyor ${++n}/${plats.length * chunks.length}: ${names[p]}…`;
+        try {
+          const r = await fetch('/api/orders/backfill', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ platform: p, from: dstr(a), to: dstr(b) }) });
+          if (r.status === 401) { location.reload(); return; }
+          const d = await r.json().catch(() => ({}));
+          if (!r.ok || !d.ok) { warn = d.error || 'hata'; continue; }
+          added += d.added; fetched += d.fetched;
+          if (d.errors && d.errors.length && !warn) warn = d.errors[0];
+        } catch (e) { warn = e.message; }
+      }
+      msgs.push(`${names[p]}: ${added} yeni (${fetched} bulundu)` + (warn ? ' — uyarı: ' + String(warn).slice(0, 80) : ''));
+    }
+    await refresh(false);
+  } finally { btn.disabled = false; btn.textContent = orig; }
+  rerenderOrders();
+  toast(msgs.join(' | '));
+}
 async function markPrinted(orders, printed = true) {
   const keys = orders.map(orderKey);
   const now = Date.now();
@@ -1547,7 +1341,18 @@ function renderOrders(data) {
   rows.innerHTML = '';
   document.getElementById('ordersEmpty').style.display = orders.length ? 'none' : 'block';
   const hide = document.getElementById('hidePrinted')?.checked;
-  const shown = hide ? orders.filter(o => !printedMap[orderKey(o)]) : orders;
+  const f = ordFilter();
+  let shown = orders;
+  if (f.active) {
+    // Filtre açıkken yazdırılanlar da gösterilir (eski siparişleri görmek için).
+    shown = orders.filter(o => (!f.from || (o.date || 0) >= f.from) && (!f.to || (o.date || 0) <= f.to) && (!f.plat || o.platform === f.plat) &&
+      (!f.q || orderHaystack(o).includes(f.q)));
+  } else if (hide) shown = orders.filter(o => !printedMap[orderKey(o)]);
+  const oldest = orders.reduce((m, o) => (o.date && (!m || o.date < m) ? o.date : m), 0);
+  const info = document.getElementById('ordFilterInfo');
+  if (info) info.textContent = (f.active ? `${shown.length} sipariş listeleniyor (yazdırılanlar dahil). ` : '') + (oldest ? 'Panelde kayıtlı en eski sipariş: ' + new Date(oldest).toLocaleDateString('tr-TR') + '.' : '');
+  const ps = document.getElementById('ordPlat');
+  if (ps && ps.options.length <= 1) activePlatforms.concat(orders.some(o => o.platform === 'store') ? [{ id: 'store', name: 'Mağaza' }] : []).forEach(p => ps.add(new Option(p.name, p.id)));
   window.__orders = shown;
   document.getElementById('ordersEmpty').style.display = shown.length ? 'none' : 'block';
   shown.forEach((o, idx) => {
@@ -1755,25 +1560,6 @@ function platformChipHtml(p, pl, rootCode) {
     </div>`;
 }
 
-// Ürünün geçerli fiyatı: Mağaza fiyatı doluysa o, boşsa platform fiyatlarının en düşüğü
-// (kartta "otomatik" davranışıyla aynı). Fiyatı olmayan ürün 0 sayılır.
-function stockEffectivePrice(p) {
-  const sp = Number(p.storePrice);
-  if (sp > 0) return sp;
-  const vals = Object.values(p.prices || {}).map(Number).filter(n => n > 0);
-  return vals.length ? Math.min(...vals) : 0;
-}
-// Hızlı filtre: stok >= 1 ve fiyat çoktan aza
-function stockInstock() {
-  document.getElementById('stockMin').value = 1;
-  document.getElementById('stockSort').value = 'price-desc';
-  stockResetRender();
-}
-function stockClearFilters() {
-  ['stockMin', 'stockMax', 'priceMin', 'priceMax'].forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
-  stockResetRender();
-}
-
 // Arama + sıralamaya göre ekranda görünecek ana ürün listesi (DOM'a dokunmaz).
 function stockComputeView() {
   const q = (document.getElementById('stockSearch').value || '').trim().toLocaleLowerCase('tr');
@@ -1799,20 +1585,10 @@ function stockComputeView() {
     });
   }
 
-  // Stok adedi ve fiyat aralığı filtresi
-  const numOf = (id) => { const el = document.getElementById(id); const v = el ? String(el.value).trim().replace(',', '.') : ''; return v === '' || isNaN(Number(v)) ? null : Number(v); };
-  const minS = numOf('stockMin'), maxS = numOf('stockMax'), minP = numOf('priceMin'), maxP = numOf('priceMax');
-  if (minS !== null) list = list.filter(p => (Number(p.centralStock) || 0) >= minS);
-  if (maxS !== null) list = list.filter(p => (Number(p.centralStock) || 0) <= maxS);
-  if (minP !== null) list = list.filter(p => stockEffectivePrice(p) >= minP);
-  if (maxP !== null) list = list.filter(p => stockEffectivePrice(p) <= maxP);
-
   const sortVal = document.getElementById('stockSort').value;
   const collator = new Intl.Collator('tr');
   list = [...list].sort((a, b) => {
     switch (sortVal) {
-      case 'price-desc': return stockEffectivePrice(b) - stockEffectivePrice(a) || collator.compare(a.name || '', b.name || '');
-      case 'price-asc': return stockEffectivePrice(a) - stockEffectivePrice(b) || collator.compare(a.name || '', b.name || '');
       case 'name-desc': return collator.compare(b.name || '', a.name || '');
       case 'code-asc': return collator.compare(a.code || '', b.code || '');
       case 'code-desc': return collator.compare(b.code || '', a.code || '');
