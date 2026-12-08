@@ -271,6 +271,7 @@
         <input type="date" id="ibFrom"> <span class="muted">–</span> <input type="date" id="ibTo">
         <button onclick="ibLoad()">Faturaları getir</button>
         <input type="text" id="ibQ" placeholder="Ara: tür, açıklama, fatura no…" style="width:200px;" oninput="ibRender()">
+        <label class="muted" style="display:flex; align-items:center; gap:5px; cursor:pointer;" title="Aynı fatura numarasına sahip kayıtları tek satırda toplar"><input type="checkbox" id="ibMerge" checked onchange="ibSel.clear(); ibRender()"> Aynı numaralıları birleştir</label>
         <span id="ibSelInfo" class="muted"></span>
       </div>
       <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:12px;">
@@ -861,7 +862,7 @@ function platformMeta(id) {
 let ibData = {};            // { pid: { rows: [...], error: '' } }
 const ibSel = new Set();
 const ibMoney = n => Number(n).toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-const ibKey = x => [x.platform, x.kind, x.id, x.date, x.debt, x.credit].join('|');
+const ibKey = x => x.mk || [x.platform, x.kind, x.id, x.date, x.debt, x.credit].join('|');
 function ibInit() {
   const f = document.getElementById('ibFrom'), t = document.getElementById('ibTo');
   if (!t.value) t.value = new Date().toISOString().slice(0, 10);
@@ -887,11 +888,40 @@ async function ibLoad() {
   ibSel.clear();
   ibRender();
 }
+// Aynı fatura numarasına sahip kayıtları (platform içinde) tek satırda toplar; numarası olmayanlar birleşmez.
+function ibMergeRows(rows, pid) {
+  const map = new Map(), out = [];
+  rows.forEach(x => {
+    const no = String(x.invoiceSerial || x.id || '').trim();
+    if (!no) { out.push({ ...x, n: 1 }); return; }
+    let m = map.get(no);
+    if (!m) {
+      m = { ...x, debt: 0, credit: 0, n: 0, mk: 'm|' + pid + '|' + no, invoiceSerial: no, _t: new Set(), _d: new Set(), _o: new Set() };
+      map.set(no, m); out.push(m);
+    }
+    m.n++; m.debt += x.debt; m.credit += x.credit;
+    if ((x.date || 0) > (m.date || 0)) m.date = x.date;
+    if (x.type) m._t.add(x.type);
+    if (x.description) m._d.add(x.description);
+    if (x.orderNumber) m._o.add(x.orderNumber);
+  });
+  out.forEach(m => {
+    if (!m._t) return;
+    m.debt = Math.round(m.debt * 100) / 100; m.credit = Math.round(m.credit * 100) / 100;
+    m.type = [...m._t].join(', ');
+    const d = [...m._d];
+    m.description = d.slice(0, 3).join('; ') + (d.length > 3 ? ` (+${d.length - 3})` : '');
+    m.orderNumber = m._o.size > 1 ? m._o.size + ' sipariş' : ([...m._o][0] || '');
+    delete m._t; delete m._d; delete m._o;
+  });
+  return out.sort((a, b) => (b.date || 0) - (a.date || 0));
+}
 function ibVisible() {
   const q = (document.getElementById('ibQ').value || '').trim().toLocaleLowerCase('tr');
+  const merge = document.getElementById('ibMerge') ? document.getElementById('ibMerge').checked : true;
   const out = {};
   Object.keys(ibData).forEach(pid => {
-    out[pid] = ibData[pid].rows.filter(x => !q || [x.type, x.description, x.invoiceSerial, x.id, x.orderNumber].join(' ').toLocaleLowerCase('tr').includes(q));
+    out[pid] = (merge ? ibMergeRows(ibData[pid].rows, pid) : ibData[pid].rows).filter(x => !q || [x.type, x.description, x.invoiceSerial, x.id, x.orderNumber].join(' ').toLocaleLowerCase('tr').includes(q));
   });
   return out;
 }
@@ -922,7 +952,7 @@ function ibRender() {
         <td style="width:28px;"><input type="checkbox" ${ibSel.has(ibKey(x)) ? 'checked' : ''} onchange="ibToggle('${escAttr(ibKey(x))}', this.checked)"></td>
         <td class="muted">${escHtml(x.date ? new Date(x.date).toLocaleDateString('tr-TR') : '—')}</td>
         <td>${escHtml(x.type)}</td>
-        <td style="font-family:monospace;">${escHtml(x.invoiceSerial || x.id)}</td>
+        <td style="font-family:monospace;">${escHtml(x.invoiceSerial || x.id)}${x.n > 1 ? ' <span class="muted" title="Bu numaralı ' + x.n + ' kayıt birleştirildi">×' + x.n + '</span>' : ''}</td>
         <td>${escHtml(x.description)}</td>
         <td class="muted">${escHtml(x.orderNumber || x.paymentOrderId || '')}</td>
         <td style="text-align:right;">${x.debt ? ibMoney(x.debt) + ' ₺' : ''}</td>
@@ -951,7 +981,7 @@ function ibPrint() {
   const all = groups.flatMap(([, r]) => r), gt = ibTotals(all);
   const tbl = groups.map(([pid, rows]) => {
     const pm = platformMeta(pid), tt = ibTotals(rows);
-    return `<h2>${escHtml(pm.name)}</h2><table><thead><tr><th>Tarih</th><th>Fatura türü</th><th>Fatura/Kayıt no</th><th>Açıklama</th><th>Sipariş/Ödeme</th><th class="r">Kesilen (₺)</th><th class="r">İade/iptal (₺)</th></tr></thead><tbody>${rows.map(x => `<tr><td>${escHtml(x.date ? new Date(x.date).toLocaleDateString('tr-TR') : '')}</td><td>${escHtml(x.type)}</td><td class="m">${escHtml(x.invoiceSerial || x.id)}</td><td>${escHtml(x.description)}</td><td>${escHtml(x.orderNumber || x.paymentOrderId || '')}</td><td class="r">${x.debt ? ibMoney(x.debt) : ''}</td><td class="r">${x.credit ? ibMoney(x.credit) : ''}</td></tr>`).join('')}<tr class="tot"><td colspan="5">${escHtml(pm.name)} toplam (${rows.length} kayıt)</td><td class="r">${ibMoney(tt.debt)}</td><td class="r">${ibMoney(tt.credit)}</td></tr></tbody></table>`;
+    return `<h2>${escHtml(pm.name)}</h2><table><thead><tr><th>Tarih</th><th>Fatura türü</th><th>Fatura/Kayıt no</th><th>Açıklama</th><th>Sipariş/Ödeme</th><th class="r">Kesilen (₺)</th><th class="r">İade/iptal (₺)</th></tr></thead><tbody>${rows.map(x => `<tr><td>${escHtml(x.date ? new Date(x.date).toLocaleDateString('tr-TR') : '')}</td><td>${escHtml(x.type)}</td><td class="m">${escHtml(x.invoiceSerial || x.id)}${x.n > 1 ? ' (' + x.n + ' kalem)' : ''}</td><td>${escHtml(x.description)}</td><td>${escHtml(x.orderNumber || x.paymentOrderId || '')}</td><td class="r">${x.debt ? ibMoney(x.debt) : ''}</td><td class="r">${x.credit ? ibMoney(x.credit) : ''}</td></tr>`).join('')}<tr class="tot"><td colspan="5">${escHtml(pm.name)} toplam (${rows.length} kayıt)</td><td class="r">${ibMoney(tt.debt)}</td><td class="r">${ibMoney(tt.credit)}</td></tr></tbody></table>`;
   }).join('');
   const w = window.open('', '_blank');
   if (!w) { toast('Açılır pencere engellendi; tarayıcıda bu site için izin ver.'); return; }
@@ -986,8 +1016,8 @@ function ibCsv() {
   const groups = ibPicked();
   if (!groups.length) { toast('Önce faturaları getir.'); return; }
   const q = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
-  const lines = [['Platform', 'Tarih', 'Fatura türü', 'Fatura/Kayıt no', 'Açıklama', 'Sipariş no', 'Kesilen tutar', 'İade/iptal'].map(q).join(';')];
-  groups.forEach(([pid, rows]) => rows.forEach(x => lines.push([platformMeta(pid).name, x.date ? new Date(x.date).toLocaleDateString('tr-TR') : '', x.type, x.invoiceSerial || x.id, x.description, x.orderNumber || '', String(x.debt).replace('.', ','), String(x.credit).replace('.', ',')].map(q).join(';'))));
+  const lines = [['Platform', 'Tarih', 'Fatura türü', 'Fatura/Kayıt no', 'Kalem sayısı', 'Açıklama', 'Sipariş no', 'Kesilen tutar', 'İade/iptal'].map(q).join(';')];
+  groups.forEach(([pid, rows]) => rows.forEach(x => lines.push([platformMeta(pid).name, x.date ? new Date(x.date).toLocaleDateString('tr-TR') : '', x.type, x.invoiceSerial || x.id, x.n || 1, x.description, x.orderNumber || '', String(x.debt).replace('.', ','), String(x.credit).replace('.', ',')].map(q).join(';'))));
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' }));
   a.download = 'gelen-faturalar.csv'; a.click();
