@@ -266,18 +266,22 @@
     <div class="panel" id="panel-inbound">
       <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:10px;">
         <span class="muted">Platform:</span>
-        <select id="ibPlatform"><option value="ty">Trendyol</option><option value="hb">Hepsiburada</option></select>
+        <select id="ibPlatform"><option value="all">Tümü (hepsi bir arada)</option><option value="ty">Trendyol</option><option value="hb">Hepsiburada</option></select>
         <span class="muted">Tarih:</span>
         <input type="date" id="ibFrom"> <span class="muted">–</span> <input type="date" id="ibTo">
         <button onclick="ibLoad()">Faturaları getir</button>
-        <button class="ghost" onclick="ibCsv()">CSV indir</button>
-        <span class="muted" style="font-size:12px;">(en fazla ~3 ay; Trendyol Cari Hesap Ekstresi'nden, Hepsiburada Kayıt Bazlı Muhasebe Servisi'nden okunur; PDF vermezler — PDF'ler satıcı panellerinde)</span>
+        <input type="text" id="ibQ" placeholder="Ara: tür, açıklama, fatura no…" style="width:200px;" oninput="ibRender()">
+        <span id="ibSelInfo" class="muted"></span>
       </div>
-      <div id="ibSummary" class="muted" style="margin-bottom:8px;"></div>
-      <div style="overflow-x:auto;"><table id="ibTable" style="display:none; width:100%;">
-        <thead><tr><th>Tarih</th><th>Fatura türü</th><th>Fatura/Kayıt no</th><th>Açıklama</th><th style="text-align:right;">Kesilen tutar (₺)</th><th style="text-align:right;">İade/iptal (₺)</th><th>Ödeme emri</th><th></th></tr></thead>
-        <tbody id="ibBody"></tbody>
-      </table></div>
+      <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:12px;">
+        <button class="ghost" onclick="ibPrint()" title="Seçili kayıtları, seçim yoksa listelenenlerin hepsini platformlara göre gruplayıp yazdırır">Yazdır (seçilen / listelenen)</button>
+        <button class="ghost" onclick="ibCsv()">CSV indir (seçilen / listelenen)</button>
+        <button class="ghost" onclick="ibSelectAll(true)">Listelenenlerin hepsini seç</button>
+        <button class="ghost" onclick="ibSelectAll(false)">Seçimi temizle</button>
+        <span class="muted" style="font-size:12px;">(en fazla ~3 ay · Trendyol ve Hepsiburada muhasebe servislerinden okunur, PDF vermezler · N11, Çiçeksepeti ve Koçtaş için API servisi henüz yok)</span>
+      </div>
+      <div id="ibSummary" class="muted" style="margin-bottom:10px;"></div>
+      <div id="ibGroups"></div>
       <div id="ibEmpty" class="empty" style="display:none;">Bu tarih aralığında fatura kaydı yok.</div>
     </div>
 
@@ -854,65 +858,138 @@ function platformMeta(id) {
 
 
 /* ---------------- Gelen faturalar (pazaryerinin bana kestiği) ---------------- */
-let ibRows = [], ibPlat = 'ty';
+let ibData = {};            // { pid: { rows: [...], error: '' } }
+const ibSel = new Set();
+const ibMoney = n => Number(n).toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const ibKey = x => [x.platform, x.kind, x.id, x.date, x.debt, x.credit].join('|');
 function ibInit() {
   const f = document.getElementById('ibFrom'), t = document.getElementById('ibTo');
   if (!t.value) t.value = new Date().toISOString().slice(0, 10);
   if (!f.value) f.value = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
 }
-const ibMoney = n => Number(n).toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 async function ibLoad() {
   ibInit();
   const sum = document.getElementById('ibSummary');
+  const sel = document.getElementById('ibPlatform').value;
+  const pids = sel === 'all' ? ['ty', 'hb'] : [sel];
   sum.textContent = 'Faturalar çekiliyor… (uzun aralıkta birkaç dakika sürebilir)';
-  try {
-    const q = new URLSearchParams({ platform: document.getElementById('ibPlatform').value, from: document.getElementById('ibFrom').value, to: document.getElementById('ibTo').value });
-    const r = await fetch('/api/platform-invoices?' + q);
-    const d = await r.json().catch(() => ({}));
-    if (!r.ok) { sum.textContent = ''; toast(d.error || 'Faturalar alınamadı.'); return; }
-    ibRows = d.rows || [];
-    ibPlat = d.platform || document.getElementById('ibPlatform').value;
-    if (d.rawSample) console.log('Hepsiburada ham örnek kayıt:', d.rawSample);
-    ibRender();
-  } catch (e) { sum.textContent = ''; toast('Faturalar alınamadı: ' + e.message); }
+  const from = document.getElementById('ibFrom').value, to = document.getElementById('ibTo').value;
+  const results = await Promise.all(pids.map(async pid => {
+    try {
+      const r = await fetch('/api/platform-invoices?' + new URLSearchParams({ platform: pid, from, to }));
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) return [pid, { rows: [], error: d.error || ('Hata (HTTP ' + r.status + ')') }];
+      if (d.rawSample) console.log('Hepsiburada ham örnek kayıt:', d.rawSample);
+      return [pid, { rows: (d.rows || []).map(x => ({ ...x, platform: pid })), error: '' }];
+    } catch (e) { return [pid, { rows: [], error: 'Bağlantı hatası: ' + e.message }]; }
+  }));
+  ibData = {}; results.forEach(([pid, v]) => ibData[pid] = v);
+  ibSel.clear();
+  ibRender();
+}
+function ibVisible() {
+  const q = (document.getElementById('ibQ').value || '').trim().toLocaleLowerCase('tr');
+  const out = {};
+  Object.keys(ibData).forEach(pid => {
+    out[pid] = ibData[pid].rows.filter(x => !q || [x.type, x.description, x.invoiceSerial, x.id, x.orderNumber].join(' ').toLocaleLowerCase('tr').includes(q));
+  });
+  return out;
+}
+function ibTotals(rows) {
+  const debt = rows.reduce((a, x) => a + x.debt, 0), credit = rows.reduce((a, x) => a + x.credit, 0);
+  return { debt, credit, net: debt - credit };
 }
 function ibRender() {
-  const body = document.getElementById('ibBody');
-  document.getElementById('ibTable').style.display = ibRows.length ? '' : 'none';
-  document.getElementById('ibEmpty').style.display = ibRows.length ? 'none' : 'block';
-  const tDebt = ibRows.reduce((a, x) => a + x.debt, 0), tCred = ibRows.reduce((a, x) => a + x.credit, 0);
-  document.getElementById('ibSummary').innerHTML = ibRows.length ? `<b>${ibRows.length}</b> kayıt · Kesilen toplam: <b>${ibMoney(tDebt)} ₺</b> · İade/iptal: <b>${ibMoney(tCred)} ₺</b> · Net: <b>${ibMoney(tDebt - tCred)} ₺</b>` : '';
-  body.innerHTML = ibRows.map((x, i) => `<tr>
-    <td>${escHtml(x.date ? new Date(x.date).toLocaleDateString('tr-TR') : '—')}</td>
-    <td>${escHtml(x.type)}</td>
-    <td style="font-family:monospace;">${escHtml(x.invoiceSerial || x.id)}</td>
-    <td>${escHtml(x.description)}</td>
-    <td style="text-align:right;">${x.debt ? ibMoney(x.debt) : ''}</td>
-    <td style="text-align:right;">${x.credit ? ibMoney(x.credit) : ''}</td>
-    <td>${escHtml(x.paymentOrderId ?? '')}</td>
-    <td>${ibPlat === 'ty' && /kargo fatura/i.test(x.type) ? `<button class="ghost small" onclick="ibCargo(${i})">Kalemler</button>` : ''}</td></tr>`).join('');
+  const vis = ibVisible(), pids = Object.keys(vis);
+  const all = pids.flatMap(p => vis[p]);
+  const box = document.getElementById('ibGroups');
+  document.getElementById('ibEmpty').style.display = (pids.length && !all.length && !pids.some(p => ibData[p].error)) ? 'block' : 'none';
+  if (!pids.length) { box.innerHTML = ''; return; }
+  const g = ibTotals(all);
+  document.getElementById('ibSummary').innerHTML = `<b>${all.length}</b> kayıt · Kesilen toplam: <b>${ibMoney(g.debt)} ₺</b> · İade/iptal: <b>${ibMoney(g.credit)} ₺</b> · Net: <b>${ibMoney(g.net)} ₺</b>`;
+  box.innerHTML = pids.map(pid => {
+    const pm = platformMeta(pid), rows = vis[pid], t = ibTotals(rows), err = ibData[pid].error;
+    const allOn = rows.length && rows.every(x => ibSel.has(ibKey(x)));
+    return `<div style="border:1px solid var(--border); border-radius:8px; margin-bottom:14px; overflow:hidden;">
+      <div style="display:flex; flex-wrap:wrap; gap:14px; align-items:center; padding:8px 12px; background:rgba(128,128,128,.08);">
+        <label style="display:flex; align-items:center; gap:6px; cursor:pointer;"><input type="checkbox" ${allOn ? 'checked' : ''} onchange="ibToggleGroup('${escAttr(pid)}', this.checked)"> <b style="color:${pm.color}; font-size:15px;">${escHtml(pm.name)}</b></label>
+        <span class="muted">${rows.length} kayıt</span>
+        <span>Kesilen: <b>${ibMoney(t.debt)} ₺</b></span><span>İade/iptal: <b>${ibMoney(t.credit)} ₺</b></span><span>Net: <b>${ibMoney(t.net)} ₺</b></span>
+        ${err ? `<span class="badge fail" title="${escAttr(err)}">Alınamadı</span>` : ''}
+      </div>
+      ${err ? `<div style="padding:8px 12px; color:var(--danger); font-size:13px;">${escHtml(err)}</div>` : ''}
+      ${rows.length ? `<div style="overflow-x:auto;"><table style="width:100%;"><tbody>${rows.map(x => `<tr>
+        <td style="width:28px;"><input type="checkbox" ${ibSel.has(ibKey(x)) ? 'checked' : ''} onchange="ibToggle('${escAttr(ibKey(x))}', this.checked)"></td>
+        <td class="muted">${escHtml(x.date ? new Date(x.date).toLocaleDateString('tr-TR') : '—')}</td>
+        <td>${escHtml(x.type)}</td>
+        <td style="font-family:monospace;">${escHtml(x.invoiceSerial || x.id)}</td>
+        <td>${escHtml(x.description)}</td>
+        <td class="muted">${escHtml(x.orderNumber || x.paymentOrderId || '')}</td>
+        <td style="text-align:right;">${x.debt ? ibMoney(x.debt) + ' ₺' : ''}</td>
+        <td style="text-align:right;">${x.credit ? '−' + ibMoney(x.credit) + ' ₺' : ''}</td>
+        <td>${pid === 'ty' && /kargo fatura/i.test(x.type) ? `<button class="ghost small" onclick="ibCargo('${escAttr(x.id)}')">Kalemler</button>` : ''}</td></tr>`).join('')}</tbody></table></div>` : ''}
+    </div>`;
+  }).join('');
+  document.getElementById('ibSelInfo').textContent = ibSel.size ? ibSel.size + ' kayıt seçili' : '';
 }
-async function ibCargo(i) {
-  const x = ibRows[i];
+function ibToggle(k, on) { on ? ibSel.add(k) : ibSel.delete(k); ibRender(); }
+function ibToggleGroup(pid, on) { (ibVisible()[pid] || []).forEach(x => on ? ibSel.add(ibKey(x)) : ibSel.delete(ibKey(x))); ibRender(); }
+function ibSelectAll(on) { const v = ibVisible(); Object.keys(v).forEach(p => v[p].forEach(x => on ? ibSel.add(ibKey(x)) : ibSel.delete(ibKey(x)))); ibRender(); }
+// Seçili kayıtlar (seçim yoksa listelenenlerin hepsi), platform sırasıyla gruplu
+function ibPicked() {
+  const v = ibVisible(), out = [];
+  Object.keys(v).forEach(pid => {
+    const rows = ibSel.size ? v[pid].filter(x => ibSel.has(ibKey(x))) : v[pid];
+    if (rows.length) out.push([pid, rows]);
+  });
+  return out;
+}
+function ibPrint() {
+  const groups = ibPicked();
+  if (!groups.length) { toast('Önce faturaları getir.'); return; }
+  const f = document.getElementById('ibFrom').value, t = document.getElementById('ibTo').value;
+  const all = groups.flatMap(([, r]) => r), gt = ibTotals(all);
+  const tbl = groups.map(([pid, rows]) => {
+    const pm = platformMeta(pid), tt = ibTotals(rows);
+    return `<h2>${escHtml(pm.name)}</h2><table><thead><tr><th>Tarih</th><th>Fatura türü</th><th>Fatura/Kayıt no</th><th>Açıklama</th><th>Sipariş/Ödeme</th><th class="r">Kesilen (₺)</th><th class="r">İade/iptal (₺)</th></tr></thead><tbody>${rows.map(x => `<tr><td>${escHtml(x.date ? new Date(x.date).toLocaleDateString('tr-TR') : '')}</td><td>${escHtml(x.type)}</td><td class="m">${escHtml(x.invoiceSerial || x.id)}</td><td>${escHtml(x.description)}</td><td>${escHtml(x.orderNumber || x.paymentOrderId || '')}</td><td class="r">${x.debt ? ibMoney(x.debt) : ''}</td><td class="r">${x.credit ? ibMoney(x.credit) : ''}</td></tr>`).join('')}<tr class="tot"><td colspan="5">${escHtml(pm.name)} toplam (${rows.length} kayıt)</td><td class="r">${ibMoney(tt.debt)}</td><td class="r">${ibMoney(tt.credit)}</td></tr></tbody></table>`;
+  }).join('');
+  const w = window.open('', '_blank');
+  if (!w) { toast('Açılır pencere engellendi; tarayıcıda bu site için izin ver.'); return; }
+  w.document.write(`<!doctype html><html lang="tr"><head><meta charset="utf-8"><title>Gelen faturalar ${escHtml(f)} – ${escHtml(t)}</title><style>
+    body{font-family:Arial,Helvetica,sans-serif;font-size:12px;color:#000;margin:18px}
+    h1{font-size:18px;margin:0 0 4px} h2{font-size:15px;margin:18px 0 6px;border-bottom:2px solid #000;padding-bottom:3px}
+    .sub{color:#444;margin-bottom:6px} table{width:100%;border-collapse:collapse;margin-bottom:8px}
+    th,td{border:1px solid #999;padding:4px 6px;text-align:left;vertical-align:top} th{background:#eee}
+    .r{text-align:right;white-space:nowrap} .m{font-family:monospace} .tot td{font-weight:bold;background:#f5f5f5}
+    .grand{margin-top:14px;font-size:14px;font-weight:bold} tr{page-break-inside:avoid} thead{display:table-header-group}
+    @media print{body{margin:8mm}}</style></head><body>
+    <h1>Pazaryerlerinin kestiği faturalar</h1><div class="sub">${escHtml(f)} – ${escHtml(t)} · ${all.length} kayıt${ibSel.size ? ' (seçilenler)' : ''}</div>
+    ${tbl}
+    <div class="grand">Genel toplam — Kesilen: ${ibMoney(gt.debt)} ₺ · İade/iptal: ${ibMoney(gt.credit)} ₺ · Net: ${ibMoney(gt.net)} ₺</div>
+    <script>window.onload=function(){setTimeout(function(){window.print();},300);}<\/script></body></html>`);
+  w.document.close();
+}
+async function ibCargo(id) {
   try {
-    const r = await fetch('/api/platform-invoices/cargo-items?id=' + encodeURIComponent(x.id));
+    const r = await fetch('/api/platform-invoices/cargo-items?id=' + encodeURIComponent(id));
     const d = await r.json().catch(() => ({}));
     if (!r.ok) { toast(d.error || 'Kalemler alınamadı.'); return; }
     const items = d.items || [];
     const tot = items.reduce((a, it) => a + (Number(it.amount) || 0), 0);
     const w = window.open('', '_blank');
     if (!w) { toast('Açılır pencere engellendi.'); return; }
-    w.document.write(`<title>Kargo faturası ${escHtml(x.id)}</title><body style="font-family:sans-serif;padding:16px"><h3>Kargo faturası ${escHtml(x.id)} — ${items.length} kalem, toplam ${ibMoney(tot)} ₺</h3><table border="1" cellpadding="5" style="border-collapse:collapse"><tr><th>Tür</th><th>Sipariş no</th><th>Paket no</th><th>Desi</th><th>Tutar (₺)</th></tr>${items.map(it => `<tr><td>${escHtml(it.shipmentPackageType)}</td><td>${escHtml(it.orderNumber)}</td><td>${escHtml(it.parcelUniqueId)}</td><td>${escHtml(it.desi)}</td><td style="text-align:right">${ibMoney(it.amount || 0)}</td></tr>`).join('')}</table></body>`);
+    w.document.write(`<title>Kargo faturası ${escHtml(id)}</title><body style="font-family:sans-serif;padding:16px"><h3>Kargo faturası ${escHtml(id)} — ${items.length} kalem, toplam ${ibMoney(tot)} ₺</h3><table border="1" cellpadding="5" style="border-collapse:collapse"><tr><th>Tür</th><th>Sipariş no</th><th>Paket no</th><th>Desi</th><th>Tutar (₺)</th></tr>${items.map(it => `<tr><td>${escHtml(it.shipmentPackageType)}</td><td>${escHtml(it.orderNumber)}</td><td>${escHtml(it.parcelUniqueId)}</td><td>${escHtml(it.desi)}</td><td style="text-align:right">${ibMoney(it.amount || 0)}</td></tr>`).join('')}</table></body>`);
     w.document.close();
   } catch (e) { toast('Kalemler alınamadı: ' + e.message); }
 }
 function ibCsv() {
-  if (!ibRows.length) { toast('Önce faturaları getir.'); return; }
-  const esc = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
-  const lines = [['Tarih', 'Fatura türü', 'Fatura/Kayıt no', 'Açıklama', 'Kesilen tutar', 'İade/iptal', 'Ödeme emri'].map(esc).join(';')]
-    .concat(ibRows.map(x => [x.date ? new Date(x.date).toLocaleDateString('tr-TR') : '', x.type, x.invoiceSerial || x.id, x.description, x.debt, x.credit, x.paymentOrderId ?? ''].map(esc).join(';')));
+  const groups = ibPicked();
+  if (!groups.length) { toast('Önce faturaları getir.'); return; }
+  const q = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+  const lines = [['Platform', 'Tarih', 'Fatura türü', 'Fatura/Kayıt no', 'Açıklama', 'Sipariş no', 'Kesilen tutar', 'İade/iptal'].map(q).join(';')];
+  groups.forEach(([pid, rows]) => rows.forEach(x => lines.push([platformMeta(pid).name, x.date ? new Date(x.date).toLocaleDateString('tr-TR') : '', x.type, x.invoiceSerial || x.id, x.description, x.orderNumber || '', String(x.debt).replace('.', ','), String(x.credit).replace('.', ',')].map(q).join(';'))));
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob(['\ufeff' + lines.join('\n')], { type: 'text/csv;charset=utf-8' }));
+  a.href = URL.createObjectURL(new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' }));
   a.download = 'gelen-faturalar.csv'; a.click();
 }
 
