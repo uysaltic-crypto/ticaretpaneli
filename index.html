@@ -2804,9 +2804,10 @@ function bnInvalidate() {
   const b = document.getElementById('bnApply'); if (b) b.disabled = true;
 }
 function bnModeChange() {
-  const lower = document.getElementById('bnMode').value === 'lower';
+  const m = document.getElementById('bnMode').value, lower = m === 'lower' || m === 'title';
   document.getElementById('bnReplaceBox').style.display = lower ? 'none' : '';
-  document.getElementById('bnLowerHint').style.display = lower ? '' : 'none';
+  const hint = document.getElementById('bnLowerHint'); hint.style.display = lower ? '' : 'none';
+  hint.innerHTML = m === 'title' ? 'Her kelimenin ilk harfi büyük, geri kalanı küçük olur (Türkçe kurala göre: İ/i, I/ı). Örn. <b>AKÇALI KAPI KOLU</b> → <b>Akçalı Kapı Kolu</b>. Önce <b>Önizle</b> ile değişecek adları görebilirsin.' : 'Tüm ürün adları küçük harfe çevrilir (Türkçe kurala göre: İ → i, I → ı). Önce <b>Önizle</b> ile değişecek adları görebilirsin.';
   bnInvalidate();
 }
 function openBulkName() {
@@ -2821,6 +2822,7 @@ function openBulkName() {
         <select id="bnMode" style="margin-bottom:8px;" onchange="bnModeChange()">
           <option value="replace">Bul ve değiştir</option>
           <option value="lower">Tüm adları küçük harf yap</option>
+          <option value="title">Baş harfler büyük, diğerleri küçük</option>
         </select>
         <div id="bnReplaceBox">
         <div style="display:flex; gap:8px; margin-bottom:8px;">
@@ -2849,7 +2851,7 @@ async function bnRun(apply) {
   const replace = document.getElementById('bnRepl').value;
   const caseSensitive = document.getElementById('bnCase').checked;
   if (mode === 'replace' && !find.trim()) { toast('Aranacak metni yaz.'); return; }
-  if (apply && !confirm(mode === 'lower' ? 'Tüm ürün adları küçük harfe çevrilecek. Devam edilsin mi?' : `Ürün adlarında "${find}" → "${replace}" değişikliği uygulanacak. Devam edilsin mi?`)) return;
+  if (apply && !confirm(mode === 'title' ? 'Tüm ürün adlarında her kelimenin baş harfi büyük, diğerleri küçük yapılacak. Devam edilsin mi?' : mode === 'lower' ? 'Tüm ürün adları küçük harfe çevrilecek. Devam edilsin mi?' : `Ürün adlarında "${find}" → "${replace}" değişikliği uygulanacak. Devam edilsin mi?`)) return;
   const box = document.getElementById('bnPreview');
   let d;
   try {

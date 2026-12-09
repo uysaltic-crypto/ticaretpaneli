@@ -4460,13 +4460,20 @@ app.post("/api/products/bulk-rename", requireAuth, (req, res) => {
   const repl = String(req.body?.replace ?? "");
   const cs = req.body?.caseSensitive !== false;
   const lowerMode = req.body?.mode === "lower"; // tüm adları küçük harfe çevir (Türkçe: İ→i, I→ı)
-  if (!lowerMode && !find.trim()) return res.status(400).json({ ok: false, error: "Aranacak metni yaz." });
+  const titleMode = req.body?.mode === "title"; // her kelimenin baş harfi büyük, kalanı küçük
+  if (!lowerMode && !titleMode && !find.trim()) return res.status(400).json({ ok: false, error: "Aranacak metni yaz." });
   const changes = [];
   for (const code of Object.keys(products)) {
     const from = String(products[code].name || "");
     let to;
     if (lowerMode) to = from.toLocaleLowerCase("tr");
-    else {
+    else if (titleMode) {
+      to = from.replace(/[^\s\-\/(),.;:+]+/gu, (w) => {
+        const lw = w.toLocaleLowerCase("tr");
+        const first = Array.from(lw)[0];
+        return first.toLocaleUpperCase("tr") + lw.slice(first.length);
+      });
+    } else {
       to = bulkReplaceName(from, find, repl, cs);
       if (to !== from) to = to.replace(/\s{2,}/g, " ").trim();
     }
