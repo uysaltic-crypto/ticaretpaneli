@@ -564,10 +564,17 @@
 let state = { orders: [], products: [], log: [], platforms: [], matchStatus: {} };
 let importPlatform = null;
 
+function dateStr(d) { return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
+function defaultRange() { const to = new Date(), from = new Date(); from.setMonth(from.getMonth() - 1); return { from: dateStr(from), to: dateStr(to) }; }
+function setDefaultDates(force) {
+  const r = defaultRange();
+  [['ordFrom', r.from], ['invFrom', r.from], ['ordTo', r.to], ['invTo', r.to]].forEach(([id, v]) => { const e = document.getElementById(id); if (e && (force || !e.value)) e.value = v; });
+}
 async function checkAuth() {
   const r = await fetch('/api/orders');
   if (r.status === 401) { document.getElementById('loginScreen').style.display = 'flex'; return; }
   document.getElementById('app').style.display = 'block';
+  setDefaultDates();
   await loadPlatforms();
   renderOrders(await r.json());
   await loadProducts();
@@ -582,6 +589,7 @@ async function login() {
   if (data.ok) {
     document.getElementById('loginScreen').style.display = 'none';
     document.getElementById('app').style.display = 'block';
+    setDefaultDates();
     await loadPlatforms();
     await refresh(false); await loadProducts(); await loadLog();
     startPolling();
@@ -850,7 +858,7 @@ async function loadInvoices() {
 }
 function invVatRate() { const v = parseFloat(String(document.getElementById('invVat').value).replace(',', '.')); return v >= 0 && v <= 100 ? v : 20; }
 function invOrders() {
-  const all = (window.__ordersData && window.__ordersData.orders) || [];
+  const all = ((window.__ordersData && window.__ordersData.orders) || []).concat((window.__ordersData && window.__ordersData.archivedOrders) || []);
   const f = document.getElementById('invFrom').value, t = document.getElementById('invTo').value;
   const from = f ? new Date(f + 'T00:00:00').getTime() : -Infinity, to = t ? new Date(t + 'T23:59:59').getTime() : Infinity;
   const q = (document.getElementById('invQ')?.value || '').trim().toLocaleLowerCase('tr');
@@ -1075,10 +1083,11 @@ function ordFilter() {
   const from = fv ? new Date(fv + 'T00:00:00').getTime() : 0, to = tv ? new Date(tv + 'T23:59:59').getTime() : 0;
   const plat = document.getElementById('ordPlat')?.value || '';
   const q = (document.getElementById('ordQ')?.value || '').trim().toLocaleLowerCase('tr');
-  return { from, to, plat, q, active: !!(from || to || plat || q) };
+  return { from, to, plat, q, active: !!(plat || q || (fv && fv !== defaultRange().from) || (tv && tv !== defaultRange().to)) };
 }
 function ordClearFilters() {
-  ['ordFrom', 'ordTo', 'ordQ'].forEach(id => { const e = document.getElementById(id); if (e) e.value = ''; });
+  const eq = document.getElementById('ordQ'); if (eq) eq.value = '';
+  setDefaultDates(true);
   const ps = document.getElementById('ordPlat'); if (ps) ps.value = '';
   rerenderOrders();
 }
@@ -1314,11 +1323,12 @@ function printOrders(orders) {
 function renderOrders(data) {
   window.__ordersData = data;
   if (!printedLoaded) { printedLoaded = true; loadPrinted(); }
-  const orders = data.orders || [];
+  const liveOrders = data.orders || [];
+  const orders = liveOrders.concat(data.archivedOrders || []);
   const activePlatforms = state.platforms.filter(p => p.configured);
   document.getElementById('orderStats').innerHTML =
-    `<div class="stat"><div class="label">TOPLAM</div><div class="value">${orders.length}</div></div>` +
-    activePlatforms.map(p => `<div class="stat"><div class="label">${p.name.toUpperCase()}</div><div class="value" style="color:${p.color}">${orders.filter(o=>o.platform===p.id).length}</div></div>`).join('');
+    `<div class="stat"><div class="label">TOPLAM</div><div class="value">${liveOrders.length}</div></div>` +
+    activePlatforms.map(p => `<div class="stat"><div class="label">${p.name.toUpperCase()}</div><div class="value" style="color:${p.color}">${liveOrders.filter(o=>o.platform===p.id).length}</div></div>`).join('');
 
   document.getElementById('fetchedAt').textContent = data.fetchedAt ? 'Son güncelleme: ' + new Date(data.fetchedAt).toLocaleTimeString('tr-TR') : '';
 
@@ -1347,7 +1357,11 @@ function renderOrders(data) {
     // Filtre açıkken yazdırılanlar da gösterilir (eski siparişleri görmek için).
     shown = orders.filter(o => (!f.from || (o.date || 0) >= f.from) && (!f.to || (o.date || 0) <= f.to) && (!f.plat || o.platform === f.plat) &&
       (!f.q || orderHaystack(o).includes(f.q)));
-  } else if (hide) shown = orders.filter(o => !printedMap[orderKey(o)]);
+  } else {
+    // Varsayılan aralık (bugün ve önceki 1 ay) her zaman uygulanır.
+    shown = orders.filter(o => (!f.from || (o.date || 0) >= f.from) && (!f.to || (o.date || 0) <= f.to));
+    if (hide) shown = shown.filter(o => !printedMap[orderKey(o)]);
+  }
   const oldest = orders.reduce((m, o) => (o.date && (!m || o.date < m) ? o.date : m), 0);
   const info = document.getElementById('ordFilterInfo');
   if (info) info.textContent = (f.active ? `${shown.length} sipariş listeleniyor (yazdırılanlar dahil). ` : '') + (oldest ? 'Panelde kayıtlı en eski sipariş: ' + new Date(oldest).toLocaleDateString('tr-TR') + '.' : '');

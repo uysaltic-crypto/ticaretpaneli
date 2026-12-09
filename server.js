@@ -2728,27 +2728,20 @@ let cache = { fetchedAt: null, orders: [], errors: [], sync: { changedCount: 0, 
    yalnızca listede/faturada görünür; STOK DÜŞÜLMEZ (anahtarları "işlenmiş" sayılır).
 ------------------------------------------------------------------ */
 let manualOrders = loadJSON("manual-orders.json", {});
-(() => { // 120 günden eski kayıtları temizle
-  const cutoff = Date.now() - 120 * 86400000;
-  let changed = false;
-  for (const k of Object.keys(manualOrders)) if ((manualOrders[k].date || 0) < cutoff) { delete manualOrders[k]; changed = true; }
-  if (changed) saveJSON("manual-orders.json", manualOrders);
-})();
+// Eski siparişler kalıcı saklanır (temizlik yok).
 
 /* Görülen siparişlerin arşivi: otomatik çekim yalnızca son günleri (Hepsiburada 96 saat) getirdiği için
    faturası henüz kesilmemiş bir sipariş pencereden çıkınca listeden kayboluyordu. Buraya her görülen
-   sipariş yazılır (120 gün); pencereden çıkanlar "archivedOrders" olarak Faturalar sekmesine verilir.
+   sipariş kalıcı yazılır; pencereden çıkanlar "archivedOrders" olarak Faturalar sekmesine verilir.
    Arşivdeki siparişlerin durumu en son görüldüğü andaki durumdur (sonradan iptal/iade olmuş olabilir). */
 let seenOrders = loadJSON("seen-orders.json", {});
 function rememberOrders(list) {
-  const cutoff = Date.now() - 120 * 86400000;
   let changed = false;
   for (const o of list) {
     if (!o || !o.date || o.platform === "store" || o.awaiting) continue;
     const k = orderKeyOf(o), prev = seenOrders[k];
     if (!prev || prev.status !== o.status || prev.amount !== o.amount || prev.date !== o.date) { seenOrders[k] = o; changed = true; }
   }
-  for (const k of Object.keys(seenOrders)) if ((seenOrders[k].date || 0) < cutoff) { delete seenOrders[k]; changed = true; }
   if (changed) saveJSON("seen-orders.json", seenOrders);
 }
 function archivedOrdersList(haveKeys) {
@@ -7057,6 +7050,8 @@ function buildBackupPayload() {
       pushLog,
       printedOrders,
       storeOrders,
+      seenOrders,
+      manualOrders,
     },
     null,
     2
@@ -7282,6 +7277,14 @@ async function restoreBackupFromDrive(fileId) {
   if (data.printedOrders && typeof data.printedOrders === "object") {
     printedOrders = { ...printedOrders, ...data.printedOrders };
     saveJSON("printed.json", printedOrders);
+  }
+  if (data.seenOrders && typeof data.seenOrders === "object") {
+    seenOrders = { ...data.seenOrders, ...seenOrders };
+    saveJSON("seen-orders.json", seenOrders);
+  }
+  if (data.manualOrders && typeof data.manualOrders === "object") {
+    manualOrders = { ...data.manualOrders, ...manualOrders };
+    saveJSON("manual-orders.json", manualOrders);
   }
   persistProducts();
   persistProcessed();
