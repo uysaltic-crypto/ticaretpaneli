@@ -43,6 +43,12 @@
   .thumb { width: 52px; height: 52px; border-radius: 10px; background: var(--input); object-fit: cover; flex: none; }
   .info { flex: 1; min-width: 0; }
   .name { font-size: 15px; font-weight: 600; line-height: 1.3; word-break: break-word; }
+  .nameIn { display:block; width:100%; font:inherit; font-size:15px; font-weight:600; line-height:1.3; color:var(--text); background:transparent; border:1px solid transparent; border-radius:8px; padding:3px 6px; margin:-3px 0 0 -6px; width:calc(100% + 6px); outline:none; text-overflow:ellipsis; }
+  .nameIn:focus { border-color:var(--accent); background:var(--input); text-overflow:clip; }
+  .pr { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
+  .pr label { display:flex; align-items:center; gap:4px; font-size:12px; color:var(--muted); background:var(--input); border:1px solid var(--border); border-radius:10px; padding:0 8px 0 8px; height:36px; }
+  .pr input { width:72px; border:0; background:transparent; color:var(--text); font-size:15px; font-weight:600; text-align:right; outline:none; min-width:0; }
+  .pr label:focus-within { border-color:var(--accent); }
   .code { font-size: 12px; color: var(--muted); margin-top: 2px; word-break: break-all; font-variant-numeric: tabular-nums; }
   .plat { font-size: 12px; color: var(--muted); margin-top: 4px; }
   .plat b { color: var(--text); font-weight: 600; }
@@ -187,14 +193,68 @@
     return parts.length ? 'Platformlarda: ' + parts.join(' · ') : '';
   }
 
+  function priceLine(p) {
+    var parts = [];
+    Object.keys(PLATFORMS).forEach(function (id) {
+      var v = p.prices && p.prices[id];
+      var n = Number(v);
+      if (v === undefined || v === null || v === '' || !isFinite(n) || n <= 0) return;
+      parts.push('<label>' + SHORT[id] + '<input class="priceIn" type="text" inputmode="decimal" data-pid="' + id + '" value="' + String(n).replace('.', ',') + '" aria-label="' + esc(PLATFORMS[id]) + ' fiyatı"> ₺</label>');
+    });
+    return parts.join('');
+  }
+
+  async function savePrice(code, input) {
+    var p = byCode[code]; if (!p) return;
+    var pid = input.getAttribute('data-pid');
+    var n = parseFloat(String(input.value).replace(/\./g, '').replace(',', '.').replace(/[^0-9.]/g, ''));
+    // "199.99" gibi noktalı girişi de kabul et
+    var raw = String(input.value).trim();
+    if (/^\d+\.\d{1,2}$/.test(raw)) n = parseFloat(raw);
+    var old = Number(p.prices && p.prices[pid]) || 0;
+    if (!isFinite(n) || n <= 0) { input.value = String(old).replace('.', ','); setStatus(code, 'Geçersiz fiyat', 'err'); return; }
+    n = Math.round(n * 100) / 100;
+    if (n === old) { input.value = String(old).replace('.', ','); return; }
+    try {
+      var r = await api('/api/products', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ barcode: code, prices: (function () { var o = {}; o[pid] = n; return o; })() }) });
+      var d = await r.json().catch(function () { return {}; });
+      if (!r.ok || d.ok === false) throw new Error(d.error || ('HTTP ' + r.status));
+      p.prices = p.prices || {}; p.prices[pid] = n;
+      input.value = String(n).replace('.', ',');
+      setStatus(code, PLATFORMS[pid] + ' fiyatı ' + input.value + ' ₺ olarak kaydedildi ✓', 'ok');
+    } catch (e) {
+      input.value = String(old).replace('.', ',');
+      if (e.message !== 'login') setStatus(code, 'Fiyat kaydedilemedi: ' + e.message, 'err');
+    }
+  }
+
+  async function saveName(code, input) {
+    var p = byCode[code]; if (!p) return;
+    var name = input.value.replace(/\s+/g, ' ').trim();
+    if (!name || name === (p.name || '')) { input.value = p.name || ''; return; }
+    try {
+      var r = await api('/api/products', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ barcode: code, name: name }) });
+      var d = await r.json().catch(function () { return {}; });
+      if (!r.ok || d.ok === false) throw new Error(d.error || ('HTTP ' + r.status));
+      p.name = name;
+      p._hay = norm([p.name, p.code, Object.values(p.skus || {}).join(' '), Object.values(p.productCodes || {}).join(' ')].join(' '));
+      input.value = name;
+      setStatus(code, 'Ad güncellendi ✓', 'ok');
+    } catch (e) {
+      input.value = p.name || '';
+      if (e.message !== 'login') setStatus(code, 'Ad kaydedilemedi: ' + e.message, 'err');
+    }
+  }
+
   function cardHtml(p) {
     var img = p.image ? '<img class="thumb" loading="lazy" src="' + esc(p.image) + '" alt="" onerror="this.style.visibility=\'hidden\'">' : '<div class="thumb"></div>';
     var qty = Number(p.centralStock);
     if (!isFinite(qty)) qty = 0;
     return '<div class="card' + (pending[p.code] ? ' pending' : '') + '" data-code="' + esc(p.code) + '">' +
       '<div class="top">' + img +
-        '<div class="info"><div class="name">' + esc(p.name || 'İsimsiz ürün') + '</div>' +
+        '<div class="info"><input class="nameIn" type="text" value="' + esc(p.name || '') + '" placeholder="İsimsiz ürün" enterkeyhint="done" autocomplete="off" aria-label="Ürün adı (değiştirmek için dokun)">' +
         '<div class="code">' + esc(p.code) + '</div>' +
+        '<div class="pr">' + priceLine(p) + '</div>' +
         '<div class="plat" data-role="plat">' + platformLine(p) + '</div></div>' +
       '</div>' +
       '<div class="ctrl">' +
@@ -336,15 +396,20 @@
     }
     if (e.target.id === 'moreBtn') { shown += PAGE; render(); }
   });
+  $('list').addEventListener('change', function (e) {
+    if (e.target.classList.contains('priceIn')) { savePrice(e.target.closest('.card').getAttribute('data-code'), e.target); return; }
+    if (!e.target.classList.contains('nameIn')) return;
+    saveName(e.target.closest('.card').getAttribute('data-code'), e.target);
+  });
   $('list').addEventListener('input', function (e) {
     if (!e.target.classList.contains('qty')) return;
     var code = e.target.closest('.card').getAttribute('data-code');
     if (e.target.value === '') return;
     setQty(code, e.target.value);
   });
-  $('list').addEventListener('focusin', function (e) { if (e.target.classList.contains('qty')) e.target.select(); });
+  $('list').addEventListener('focusin', function (e) { if (e.target.classList.contains('qty') || e.target.classList.contains('priceIn')) e.target.select(); });
   $('list').addEventListener('keydown', function (e) {
-    if (e.target.classList.contains('qty') && e.key === 'Enter') e.target.blur();
+    if ((e.target.classList.contains('qty') || e.target.classList.contains('nameIn') || e.target.classList.contains('priceIn')) && e.key === 'Enter') e.target.blur();
   });
   $('list').addEventListener('focusout', function (e) {
     if (!e.target.classList.contains('qty')) return;
