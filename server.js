@@ -275,39 +275,147 @@ function hbAuthConfig() {
   return { auth: { username: HB_USERNAME, password: HB_PASSWORD }, userAgent: `${HB_MERCHANT_ID} - SelfIntegration` };
 }
 
-async function fetchHepsiburadaOrders() {
-  if (!hbConfigured()) return { platform: "hb", error: "Hepsiburada API bilgileri .env dosyasında eksik.", orders: [] };
+// Hepsiburada tarih alanları saat dilimi olmadan gelebilir; Türkiye saati (+03:00) kabul edilir.
+function hbOrderMs(v) {
+  if (v == null || v === "") return null;
+  if (typeof v === "number") return v;
+  let s = String(v).trim();
+  if (/^\d{4}-\d{2}-\d{2}T[\d:.]+$/.test(s)) s += "+03:00";
+  const t = Date.parse(s);
+  return isNaN(t) ? null : t;
+}
+
+// Sayfalayarak liste çeker. Yanıt dizi ya da { items | packages | data } olabilir.
+// Hepsiburada dokümanı: açık paketlerde limit en fazla 10, kargolanan/teslim edilen uçlarda 50, açık siparişlerde 100.
+async function hbListAll(path, { pageSize, params = {}, maxPages = 60 }) {
   const { HB_MERCHANT_ID, HB_ENV } = process.env;
   const hbAuth = hbAuthConfig();
   const host = HB_ENV === "test" ? "oms-external-sit.hepsiburada.com" : "oms-external.hepsiburada.com";
-  const url = `https://${host}/packages/merchantid/${HB_MERCHANT_ID}`;
-
-  try {
-    // Hepsiburada bu uçta limit ve offset parametrelerini ZORUNLU tutuyor
-    // ("Bad Request limit and offset parameters are required") — sayfalayarak çekiyoruz.
-    const raw = [];
-    const limit = 50;
-    for (let page = 0; page < 40; page++) {
-      const resp = await axios.get(url, {
-        auth: hbAuth.auth,
-        params: { timespan: Number(process.env.HB_TIMESPAN_HOURS) || 96, limit, offset: page * limit },
-        headers: { "User-Agent": hbAuth.userAgent, Accept: "application/json" },
-        timeout: 20000,
-      });
-      const batch = Array.isArray(resp.data) ? resp.data : resp.data?.items || resp.data?.Items || resp.data?.packages || [];
-      raw.push(...batch);
-      if (batch.length < limit) break;
-    }
-    return { platform: "hb", error: null, orders: raw.map(normalizeHbPackage) };
-  } catch (err) {
-    const msg =
-      err.response?.status === 401 || err.response?.status === 403
-        ? "Hepsiburada kimlik doğrulama hatası — kullanıcı adı/şifreyi kontrol et."
-        : err.response?.data
-        ? `Hepsiburada hata: ${JSON.stringify(err.response.data).slice(0, 300)}`
-        : `Hepsiburada bağlantı hatası: ${err.message}`;
-    return { platform: "hb", error: msg, orders: [] };
+  const url = `https://${host}${path.replace("{id}", HB_MERCHANT_ID)}`;
+  const out = [];
+  for (let page = 0; page < maxPages; page++) {
+    const resp = await axios.get(url, {
+      auth: hbAuth.auth,
+      params: { ...params, limit: pageSize, offset: page * pageSize },
+      headers: { "User-Agent": hbAuth.userAgent, Accept: "application/json" },
+      timeout: 20000,
+    });
+    const d = resp.data;
+    const batch = Array.isArray(d) ? d : d?.items || d?.Items || d?.packages || d?.data || [];
+    out.push(...batch);
+    if (batch.length < pageSize) break;
   }
+  return out;
+}
+
+// Kargolanan / teslim edilen uçları yalnızca sipariş no, paket no, barkod ve tarih verir
+// (müşteri ve ürün bilgisi yoktur). Alanlar varsa normalizeHbPackage onları da kullanır.
+function normalizeHbShipment(pkg, status) {
+  const o = normalizeHbPackage(pkg);
+  const pn = pkg.PackageNumber || pkg.packageNumber;
+  const when = hbOrderMs(pkg.ShippedDate || pkg.shippedDate || pkg.DeliveredDate || pkg.deliveredDate);
+  return {
+    ...o,
+    orderNumber: pkg.OrderNumber || pkg.orderNumber || o.orderNumber,
+    packageId: String(pn || o.packageId),
+    customer: o.customer === "Müşteri" ? "—" : o.customer,
+    productSummary: o.productSummary === "—" ? `${status} (ürün bilgisi bu uçta gelmiyor)` : o.productSummary,
+    status,
+    date: o.date || when,
+    partial: true,
+  };
+}
+
+// "Paketlenecek" (ödemesi tamamlanmış, henüz paketlenmemiş) kalemler → siparişe göre gruplanır.
+function normalizeHbOpenItems(items) {
+  const money = (v) => (v && typeof v === "object" ? Number(v.amount ?? v.Amount ?? 0) || 0 : Number(v) || 0);
+  const groups = new Map();
+  for (const it of items) {
+    const on = String(it.orderNumber || it.OrderNumber || "").trim();
+    if (!on) continue;
+    if (!groups.has(on)) {
+      groups.set(on, {
+        platform: "hb",
+        orderNumber: on,
+        packageId: on,
+        customer: it.customerName || it.CustomerName || "Müşteri",
+        city: it.shippingAddress?.city || it.shippingAddress?.City || it.shippingCity || "",
+        amount: 0,
+        status: "Paketlenecek",
+        date: hbOrderMs(it.orderDate || it.OrderDate),
+        lines: [],
+        awaiting: true,
+      });
+    }
+    const g = groups.get(on);
+    g.lines.push({
+      barcode: String(it.merchantSku || it.MerchantSku || it.sku || it.Sku || "").trim(),
+      quantity: Number(it.quantity || it.Quantity || 1),
+      name: it.name || it.productName || it.sku || "",
+    });
+    g.amount += money(it.totalPrice ?? it.TotalPrice);
+  }
+  return [...groups.values()].map((g) => ({
+    ...g,
+    productSummary: g.lines.map((l) => `${l.name || l.barcode || "Ürün"} x${l.quantity}`).join(", ") || "—",
+  }));
+}
+
+// Kargolanan + teslim edilen siparişler: Hepsiburada yalnızca son ~1 ayı verir. 10 dk önbellekte tutulur.
+let hbHistCache = { at: 0, orders: [] };
+async function hbHistory() {
+  if (Date.now() - hbHistCache.at < 10 * 60 * 1000) return hbHistCache.orders;
+  const list = [];
+  // Teslim edilenler önce: aynı paket iki listede de görünürse "teslim edildi" kalır.
+  const delivered = await hbListAll("/packages/merchantid/{id}/delivered", { pageSize: 50 });
+  list.push(...delivered.map((p) => normalizeHbShipment(p, "Teslim edildi")));
+  const shipped = await hbListAll("/packages/merchantid/{id}/shipped", { pageSize: 50 });
+  list.push(...shipped.map((p) => normalizeHbShipment(p, "Kargoda")));
+  hbHistCache = { at: Date.now(), orders: list };
+  return list;
+}
+
+async function fetchHepsiburadaOrders() {
+  if (!hbConfigured()) return { platform: "hb", error: "Hepsiburada API bilgileri .env dosyasında eksik.", orders: [], displayOnly: [] };
+  const errs = [];
+  const errText = (label, err) =>
+    err.response?.status === 401 || err.response?.status === 403
+      ? `Hepsiburada ${label}: kimlik doğrulama hatası — kullanıcı adı/şifreyi kontrol et.`
+      : err.response?.data
+      ? `Hepsiburada ${label}: ${JSON.stringify(err.response.data).slice(0, 300)}`
+      : `Hepsiburada ${label}: ${err.message}`;
+  const days = Number(process.env.HB_HISTORY_DAYS) || 7;
+  const cutoff = Date.now() - days * 86400000;
+
+  // 1) Paketlenmiş, gönderime hazır paketler → stok düşme bunlardan yapılır (eskiden olduğu gibi).
+  let packages = [];
+  try {
+    const raw = await hbListAll("/packages/merchantid/{id}", { pageSize: 10, params: { timespan: Number(process.env.HB_TIMESPAN_HOURS) || days * 24 }, maxPages: 100 });
+    packages = raw.map(normalizeHbPackage);
+  } catch (err) { errs.push(errText("paketler", err)); }
+
+  // 2) Henüz paketlenmemiş siparişler (yalnızca görüntü; stok paketlenince düşer, çift düşmesin diye).
+  let awaiting = [];
+  try {
+    const raw = await hbListAll("/orders/merchantid/{id}", { pageSize: 100, maxPages: 20 });
+    awaiting = normalizeHbOpenItems(raw);
+  } catch (err) { errs.push(errText("paketlenecek siparişler", err)); }
+
+  // 3) Kargolanan / teslim edilen siparişler (yalnızca görüntü; stoğa dokunmaz).
+  let history = [];
+  try {
+    history = (await hbHistory()).filter((o) => !o.date || o.date >= cutoff);
+  } catch (err) { errs.push(errText("kargolanan siparişler", err)); }
+
+  const seen = new Set(packages.map((o) => orderKeyOf(o)));
+  const displayOnly = [];
+  for (const o of [...awaiting, ...history]) {
+    const k = orderKeyOf(o);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    displayOnly.push(o);
+  }
+  return { platform: "hb", error: errs.length ? errs.join(" | ") : null, orders: packages, displayOnly };
 }
 
 // Paketten kargo firması + takip numarasını çıkarır. Platformlar bu alanları farklı adlarla
@@ -389,7 +497,7 @@ function normalizeHbPackage(pkg) {
     productSummary: productSummary || "—",
     amount: Number(total) || 0,
     status: pkg.Status || pkg.status || "Open",
-    date: pkg.OrderDate || pkg.orderDate || pkg.PackageDate || pkg.packageDate || null,
+    date: hbOrderMs(pkg.OrderDate || pkg.orderDate || pkg.PackageDate || pkg.packageDate),
     lines,
     ...pickHbCargo(pkg),
   };
@@ -2572,7 +2680,7 @@ function rememberOrders(list) {
   const cutoff = Date.now() - 120 * 86400000;
   let changed = false;
   for (const o of list) {
-    if (!o || !o.date || o.platform === "store") continue;
+    if (!o || !o.date || o.platform === "store" || o.awaiting) continue;
     const k = orderKeyOf(o), prev = seenOrders[k];
     if (!prev || prev.status !== o.status || prev.amount !== o.amount || prev.date !== o.date) { seenOrders[k] = o; changed = true; }
   }
@@ -2587,6 +2695,20 @@ function archivedOrdersList(haveKeys) {
 }
 // Fatura kesme/PDF gibi işlemler için: canlı + arşiv siparişleri birlikte
 function allKnownOrders() { return [...(cache.orders || []), ...(cache.archivedOrders || [])]; }
+
+// Zaten kargolanmış/teslim edilmiş Hepsiburada siparişleri "yazdırıldı" sayılır: "Yazdırılmamışları yazdır"
+// onları tekrar basmasın, varsayılan görünümde de iş çıkarmasınlar. Görmek için "Yazdırılanları gizle"yi kapat
+// ya da tarih/arama filtresini kullan. HB_HIDE_SHIPPED=0 ile bu davranış kapatılır.
+function hbMarkShippedHandled(list) {
+  if (process.env.HB_HIDE_SHIPPED === "0") return;
+  let changed = false;
+  for (const o of list) {
+    if (o.platform !== "hb" || o.awaiting) continue;
+    const k = orderKeyOf(o);
+    if (!printedOrders[k]) { printedOrders[k] = o.date || Date.now(); changed = true; }
+  }
+  if (changed) { saveJSON("printed.json", printedOrders); schedulePrintedDriveSave(); }
+}
 
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -2657,22 +2779,18 @@ async function fetchOrdersRange(pid, from, to) {
     });
   } else if (pid === "hb") {
     if (!hbConfigured()) throw new Error("Hepsiburada API bilgileri eksik.");
-    const { HB_MERCHANT_ID, HB_ENV } = process.env;
-    const hbAuth = hbAuthConfig();
-    const host = HB_ENV === "test" ? "oms-external-sit.hepsiburada.com" : "oms-external.hepsiburada.com";
-    // Bu uç yalnızca "son N saat" (timespan) kabul ediyor; aralığın başlangıcına kadar geri gidip sonra tarihe göre süzüyoruz.
-    const hours = Math.ceil((Date.now() - from) / 3600000);
-    await tryWin("Hepsiburada", async () => {
-      for (let page = 0; page < 60; page++) {
-        const resp = await axios.get(`https://${host}/packages/merchantid/${HB_MERCHANT_ID}`, {
-          auth: hbAuth.auth, params: { timespan: hours, limit: 50, offset: page * 50 },
-          headers: { "User-Agent": hbAuth.userAgent, Accept: "application/json" }, timeout: 30000,
-        });
-        const batch = Array.isArray(resp.data) ? resp.data : resp.data?.items || resp.data?.Items || resp.data?.packages || [];
-        out.push(...batch.map(normalizeHbPackage));
-        if (batch.length < 50) break;
-      }
+    // Teslim edilenler önce: aynı paket iki listede de varsa "teslim edildi" kalır (sonradan gelen tekrarlar elenir).
+    await tryWin("Hepsiburada (teslim edilen)", async () => {
+      out.push(...(await hbListAll("/packages/merchantid/{id}/delivered", { pageSize: 50 })).map((p) => normalizeHbShipment(p, "Teslim edildi")));
     });
+    await tryWin("Hepsiburada (kargolanan)", async () => {
+      out.push(...(await hbListAll("/packages/merchantid/{id}/shipped", { pageSize: 50 })).map((p) => normalizeHbShipment(p, "Kargoda")));
+    });
+    await tryWin("Hepsiburada (paketler)", async () => {
+      const hours = Math.ceil((Date.now() - from) / 3600000);
+      out.push(...(await hbListAll("/packages/merchantid/{id}", { pageSize: 10, params: { timespan: hours }, maxPages: 150 })).map(normalizeHbPackage));
+    });
+    if (from < Date.now() - 31 * DAY) errors.push("Hepsiburada kargolanan/teslim edilen siparişleri yalnızca son ~1 ay için veriyor; daha eski tarihler yalnızca panelin daha önce kaydettiği siparişlerden gelir.");
   } else {
     throw new Error("Bilinmeyen platform: " + pid);
   }
@@ -2719,7 +2837,9 @@ app.post("/api/orders/backfill", requireAuth, async (req, res) => {
 
 async function refreshAll() {
   const results = await Promise.all(PLATFORMS.map((p) => p.fetchOrders()));
-  const freshOrders = results.flatMap((r) => r.orders);
+  // displayOnly: yalnızca listede gösterilir (stok düşmez). Şu an Hepsiburada'nın paketlenecek/kargolanan/teslim edilen siparişleri.
+  const freshOrders = results.flatMap((r) => [...r.orders, ...(r.displayOnly || [])]);
+  try { hbMarkShippedHandled(results.flatMap((r) => r.displayOnly || [])); } catch (e) { console.log("[hb] işaretleme hatası:", e.message); }
   const haveKeys = new Set(freshOrders.map((o) => orderKeyOf(o)));
   const manualExtra = Object.values(manualOrders).filter((o) => !haveKeys.has(orderKeyOf(o)));
   const merged = [...freshOrders, ...manualExtra, ...storeOrdersNormalized()].sort((a, b) => (b.date || 0) - (a.date || 0));
@@ -2793,16 +2913,14 @@ app.get("/api/hb/probe-orders", requireAuth, async (req, res) => {
   const hbAuth = hbAuthConfig();
   const host = HB_ENV === "test" ? "oms-external-sit.hepsiburada.com" : "oms-external.hepsiburada.com";
   const hours = Math.min(720, Number(req.query.hours) || 336);
-  const fmt = (t) => new Date(t).toISOString().slice(0, 16).replace("T", " ");
-  const end = Date.now(), begin = end - hours * 3600000;
   const base = `https://${host}`;
   const mid = HB_MERCHANT_ID;
   const candidates = [
-    ["packages (timespan)", `${base}/packages/merchantid/${mid}`, { timespan: hours, limit: 10, offset: 0 }],
-    ["packages (begindate/enddate)", `${base}/packages/merchantid/${mid}`, { begindate: fmt(begin), enddate: fmt(end), limit: 10, offset: 0 }],
-    ["packages status/shipped", `${base}/packages/merchantid/${mid}/status/shipped`, { begindate: fmt(begin), enddate: fmt(end), limit: 10, offset: 0 }],
-    ["packages status/intransit", `${base}/packages/merchantid/${mid}/status/intransit`, { begindate: fmt(begin), enddate: fmt(end), limit: 10, offset: 0 }],
-    ["orders (açık kalemler)", `${base}/orders/merchantid/${mid}`, { limit: 10, offset: 0 }],
+    ["packages (açık paketler)", `${base}/packages/merchantid/${mid}`, { timespan: hours, limit: 10, offset: 0 }],
+    ["orders (paketlenecek)", `${base}/orders/merchantid/${mid}`, { limit: 10, offset: 0 }],
+    ["packages/shipped (kargolanan)", `${base}/packages/merchantid/${mid}/shipped`, { limit: 5, offset: 0 }],
+    ["packages/delivered (teslim edilen)", `${base}/packages/merchantid/${mid}/delivered`, { limit: 5, offset: 0 }],
+    ["packages/missing-invoice (faturasız)", `${base}/packages/merchantid/${mid}/missing-invoice`, { limit: 5, offset: 0 }],
   ];
   const results = [];
   for (const [label, url, params] of candidates) {
