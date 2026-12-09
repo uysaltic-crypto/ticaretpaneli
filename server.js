@@ -322,6 +322,7 @@ function normalizeHbShipment(pkg, status) {
     productSummary: o.productSummary === "—" ? `${status} (ürün bilgisi bu uçta gelmiyor)` : o.productSummary,
     status,
     date: o.date || when,
+    hasInvoice: pkg.HasInvoice ?? pkg.hasInvoice,
     partial: true,
   };
 }
@@ -359,6 +360,14 @@ function normalizeHbOpenItems(items) {
     ...g,
     productSummary: g.lines.map((l) => `${l.name || l.barcode || "Ürün"} x${l.quantity}`).join(", ") || "—",
   }));
+}
+
+// Daha önce "gönderime hazır paket" olarak görülmüş siparişin müşteri/ürün/tutar bilgisi arşivde durur;
+// kargolanınca gelen kısıtlı kaydı o bilgilerle tamamlar (durum, takip no ve fatura bilgisi yenisinden).
+function hbEnrichFromArchive(o) {
+  const prev = (typeof seenOrders !== "undefined" && seenOrders[orderKeyOf(o)]) || manualOrders?.[orderKeyOf(o)];
+  if (!prev || prev.partial || !(prev.lines && prev.lines.length)) return o;
+  return { ...prev, status: o.status, trackingNumber: o.trackingNumber || prev.trackingNumber, hasInvoice: o.hasInvoice, partial: false };
 }
 
 // Kargolanan + teslim edilen siparişler: Hepsiburada yalnızca son ~1 ayı verir. 10 dk önbellekte tutulur.
@@ -404,7 +413,7 @@ async function fetchHepsiburadaOrders() {
   // 3) Kargolanan / teslim edilen siparişler (yalnızca görüntü; stoğa dokunmaz).
   let history = [];
   try {
-    history = (await hbHistory()).filter((o) => !o.date || o.date >= cutoff);
+    history = (await hbHistory()).map(hbEnrichFromArchive).filter((o) => !o.date || o.date >= cutoff);
   } catch (err) { errs.push(errText("kargolanan siparişler", err)); }
 
   const seen = new Set(packages.map((o) => orderKeyOf(o)));
@@ -490,10 +499,10 @@ function normalizeHbPackage(pkg) {
 
   return {
     platform: "hb",
-    orderNumber: pkg.OrderNumber || pkg.orderNumber || pkg.PackageNumber || pkg.packageNumber || "—",
+    orderNumber: pkg.OrderNumber || pkg.orderNumber || items[0]?.orderNumber || items[0]?.OrderNumber || pkg.PackageNumber || pkg.packageNumber || "—",
     packageId: String(pkg.PackageNumber || pkg.packageNumber || pkg.Id || pkg.id || pkg.OrderNumber || pkg.orderNumber || ""),
-    customer: pkg.CustomerName || pkg.customerName || pkg.ShippingAddress?.Name || "Müşteri",
-    city: pkg.ShippingAddress?.City || pkg.shippingAddress?.city || pkg.City || "",
+    customer: pkg.CustomerName || pkg.customerName || pkg.recipientName || pkg.RecipientName || pkg.companyName || items[0]?.customerName || items[0]?.CustomerName || pkg.ShippingAddress?.Name || "Müşteri",
+    city: pkg.ShippingAddress?.City || pkg.shippingAddress?.city || pkg.shippingCity || pkg.City || "",
     productSummary: productSummary || "—",
     amount: Number(total) || 0,
     status: pkg.Status || pkg.status || "Open",
@@ -2781,10 +2790,10 @@ async function fetchOrdersRange(pid, from, to) {
     if (!hbConfigured()) throw new Error("Hepsiburada API bilgileri eksik.");
     // Teslim edilenler önce: aynı paket iki listede de varsa "teslim edildi" kalır (sonradan gelen tekrarlar elenir).
     await tryWin("Hepsiburada (teslim edilen)", async () => {
-      out.push(...(await hbListAll("/packages/merchantid/{id}/delivered", { pageSize: 50 })).map((p) => normalizeHbShipment(p, "Teslim edildi")));
+      out.push(...(await hbListAll("/packages/merchantid/{id}/delivered", { pageSize: 50 })).map((p) => hbEnrichFromArchive(normalizeHbShipment(p, "Teslim edildi"))));
     });
     await tryWin("Hepsiburada (kargolanan)", async () => {
-      out.push(...(await hbListAll("/packages/merchantid/{id}/shipped", { pageSize: 50 })).map((p) => normalizeHbShipment(p, "Kargoda")));
+      out.push(...(await hbListAll("/packages/merchantid/{id}/shipped", { pageSize: 50 })).map((p) => hbEnrichFromArchive(normalizeHbShipment(p, "Kargoda"))));
     });
     await tryWin("Hepsiburada (paketler)", async () => {
       const hours = Math.ceil((Date.now() - from) / 3600000);
@@ -2923,6 +2932,7 @@ app.get("/api/hb/probe-orders", requireAuth, async (req, res) => {
     ["packages/missing-invoice (faturasız)", `${base}/packages/merchantid/${mid}/missing-invoice`, { limit: 5, offset: 0 }],
   ];
   const results = [];
+  const samples = [];
   for (const [label, url, params] of candidates) {
     try {
       const r = await axios.get(url, {
@@ -2931,6 +2941,7 @@ app.get("/api/hb/probe-orders", requireAuth, async (req, res) => {
       });
       const d = r.data;
       const arr = Array.isArray(d) ? d : d?.items || d?.Items || d?.packages || d?.data || [];
+      if (Array.isArray(arr) && arr[0] && /shipped|delivered/.test(label)) samples.push(arr[0]);
       results.push({
         label, http: r.status, count: Array.isArray(arr) ? arr.length : null,
         firstKeys: Array.isArray(arr) && arr[0] ? Object.keys(arr[0]).slice(0, 25) : undefined,
@@ -2940,6 +2951,23 @@ app.get("/api/hb/probe-orders", requireAuth, async (req, res) => {
     } catch (err) {
       results.push({ label, error: err.message });
     }
+  }
+  // Müşteri/tutar bilgisi için olası "detay" uçları (kargolanan/teslim edilen kayıttaki numaralarla). Yalnızca okur.
+  const smp = samples[0] || {};
+  const on = smp.OrderNumber || smp.orderNumber || (smp.OrderNumbers || smp.orderNumbers || [])[0];
+  const pn = smp.PackageNumber || smp.packageNumber;
+  const detail = [
+    ["detay: orders/ordernumber", `${base}/orders/merchantid/${mid}/ordernumber/${on}`],
+    ["detay: packages/packagenumber", `${base}/packages/merchantid/${mid}/packagenumber/${pn}`],
+  ];
+  for (const [label, url] of detail) {
+    if (!on && !pn) { results.push({ label, error: "örnek sipariş/paket yok" }); continue; }
+    try {
+      const r = await axios.get(url, { auth: hbAuth.auth, timeout: 20000, validateStatus: () => true, headers: { "User-Agent": hbAuth.userAgent, Accept: "application/json" } });
+      const d = r.data;
+      const first = Array.isArray(d) ? d[0] : d?.items?.[0] || d?.Items?.[0] || d;
+      results.push({ label, http: r.status, keys: first && typeof first === "object" ? Object.keys(first).slice(0, 30) : undefined, body: typeof d === "string" ? d.slice(0, 200) : undefined });
+    } catch (err) { results.push({ label, error: err.message }); }
   }
   res.json({ ok: true, hours, results });
 });
