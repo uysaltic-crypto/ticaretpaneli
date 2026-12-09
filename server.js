@@ -384,6 +384,60 @@ async function hbHistory() {
   return list;
 }
 
+// Sipariş numarasıyla detay: müşteri adı, teslimat adresi, ürün adı/adet ve tutar (probe ile doğrulandı:
+// GET /orders/merchantid/{id}/ordernumber/{no} → kalem listesi). Kargolanan/teslim edilen uçlarında bu bilgiler yok.
+const hbDetailFail = new Map(); // bulunamayan siparişler 6 saat boyunca tekrar sorulmaz
+async function hbFetchOrderDetail(orderNumber) {
+  const { HB_MERCHANT_ID, HB_ENV } = process.env;
+  const hbAuth = hbAuthConfig();
+  const host = HB_ENV === "test" ? "oms-external-sit.hepsiburada.com" : "oms-external.hepsiburada.com";
+  const r = await axios.get(`https://${host}/orders/merchantid/${HB_MERCHANT_ID}/ordernumber/${encodeURIComponent(orderNumber)}`, {
+    auth: hbAuth.auth, timeout: 15000, validateStatus: () => true,
+    headers: { "User-Agent": hbAuth.userAgent, Accept: "application/json" },
+  });
+  if (r.status !== 200) return null;
+  const d = r.data;
+  const items = Array.isArray(d) ? d : d?.items || d?.Items || (d && typeof d === "object" && d.orderNumber ? [d] : []);
+  return items.length ? items : null;
+}
+function hbApplyDetail(o, items) {
+  const money = (v) => (v && typeof v === "object" ? Number(v.amount ?? v.Amount ?? 0) || 0 : Number(v) || 0);
+  const first = items[0] || {};
+  const addr = first.shippingAddress && typeof first.shippingAddress === "object" ? first.shippingAddress : {};
+  const lines = items.map((it) => ({ barcode: String(it.sku || it.merchantSku || "").trim(), quantity: Number(it.quantity) || 1, name: it.name || it.productName || it.sku || "" }));
+  return {
+    ...o,
+    customer: first.customerName || o.customer,
+    city: addr.city || addr.town || addr.City || addr.Town || o.city || "",
+    lines,
+    productSummary: lines.map((l) => `${l.name || l.barcode || "Ürün"} x${l.quantity}`).join(", ") || o.productSummary,
+    amount: items.reduce((t, it) => t + money(it.totalPrice ?? it.TotalPrice), 0) || o.amount,
+    partial: false,
+  };
+}
+// Kısıtlı (partial) kayıtları detay ucuyla tamamlar. Her turda en fazla maxCalls istek; kalanlar sonraki turda.
+// Tamamlanan kayıtlar arşive yazıldığı için (rememberOrders) aynı sipariş için bir daha sorulmaz.
+async function hbEnrichDetails(list, maxCalls = 30) {
+  const todo = list
+    .filter((o) => o.partial && o.orderNumber && o.orderNumber !== "—" && !((hbDetailFail.get(o.orderNumber) || 0) > Date.now() - 6 * 3600000))
+    .slice(0, maxCalls);
+  if (!todo.length) return list;
+  const done = new Map();
+  let idx = 0;
+  const worker = async () => {
+    while (idx < todo.length) {
+      const o = todo[idx++];
+      try {
+        const items = await hbFetchOrderDetail(o.orderNumber);
+        if (items) done.set(orderKeyOf(o), hbApplyDetail(o, items));
+        else hbDetailFail.set(o.orderNumber, Date.now());
+      } catch (e) { hbDetailFail.set(o.orderNumber, Date.now()); }
+    }
+  };
+  await Promise.all([worker(), worker(), worker(), worker()]);
+  return list.map((o) => done.get(orderKeyOf(o)) || o);
+}
+
 async function fetchHepsiburadaOrders() {
   if (!hbConfigured()) return { platform: "hb", error: "Hepsiburada API bilgileri .env dosyasında eksik.", orders: [], displayOnly: [] };
   const errs = [];
@@ -414,6 +468,7 @@ async function fetchHepsiburadaOrders() {
   let history = [];
   try {
     history = (await hbHistory()).map(hbEnrichFromArchive).filter((o) => !o.date || o.date >= cutoff);
+    history = await hbEnrichDetails(history, 30);
   } catch (err) { errs.push(errText("kargolanan siparişler", err)); }
 
   const seen = new Set(packages.map((o) => orderKeyOf(o)));
@@ -2799,6 +2854,11 @@ async function fetchOrdersRange(pid, from, to) {
       const hours = Math.ceil((Date.now() - from) / 3600000);
       out.push(...(await hbListAll("/packages/merchantid/{id}", { pageSize: 10, params: { timespan: hours }, maxPages: 150 })).map(normalizeHbPackage));
     });
+    {
+      const keep = out.splice(0).filter((o) => !o.date || (o.date >= from && o.date <= to + DAY));
+      await tryWin("Hepsiburada (sipariş detayı)", async () => { out.push(...(await hbEnrichDetails(keep, 80))); });
+      if (!out.length) out.push(...keep);
+    }
     if (from < Date.now() - 31 * DAY) errors.push("Hepsiburada kargolanan/teslim edilen siparişleri yalnızca son ~1 ay için veriyor; daha eski tarihler yalnızca panelin daha önce kaydettiği siparişlerden gelir.");
   } else {
     throw new Error("Bilinmeyen platform: " + pid);
