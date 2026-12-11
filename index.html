@@ -3439,8 +3439,8 @@ function reconRender(zero) {
     head = '<th></th><th>SKU/Barkod</th><th>Ad</th><th>Platform stok</th><th>Fiyat</th>';
     rowFn = x => `<tr><td><input type="checkbox" ${reconCur.sel.has(x.sku) ? 'checked' : ''} onchange="reconToggle('${escAttr(x.sku)}', this.checked)"></td><td style="font-family:monospace;">${escHtml(x.sku)}</td><td>${escHtml(x.name)}</td><td>${x.stock}</td><td>${x.price ?? ''}</td></tr>`;
   } else if (reconCur.tab === 'onlyPanel') {
-    head = '<th>Ürün kodu</th><th>Platform SKU</th><th>Ad</th><th>Panelde son bilinen stok</th>';
-    rowFn = x => `<tr><td style="font-family:monospace;">${escHtml(x.code)}</td><td style="font-family:monospace;">${escHtml(x.sku)}</td><td>${escHtml(x.name)}</td><td>${x.panelStock}</td></tr>`;
+    head = '<th>Ürün kodu</th><th>Platform SKU</th><th>Ad</th><th>Panelde son bilinen stok</th><th></th>';
+    rowFn = x => `<tr><td style="font-family:monospace;">${escHtml(x.code)}</td><td style="font-family:monospace;">${escHtml(x.sku)}</td><td>${escHtml(x.name)}</td><td>${x.panelStock}</td><td><button class="ghost small" onclick="reconOpenNew('${escAttr(x.code)}')">Ürün aç</button></td></tr>`;
   } else {
     head = '<th></th><th>Ürün kodu</th><th>Ad</th><th>Panel</th><th>Platform</th>';
     rowFn = x => `<tr><td><input type="checkbox" ${reconCur.sel.has(x.sku) ? 'checked' : ''} onchange="reconToggle('${escAttr(x.sku)}', this.checked)"></td><td style="font-family:monospace;">${escHtml(x.code)}</td><td>${escHtml(x.name)}</td><td>${x.panel}</td><td>${x.platform}</td></tr>`;
@@ -3467,6 +3467,12 @@ function reconRender(zero) {
       <button class="small" ${R.onlyPlatform.total ? '' : 'disabled'} onclick="reconImport(true)">Hepsini panele ekle (${R.onlyPlatform.total})</button>
       <button class="small" style="background:var(--danger); color:#fff;" ${n && !(zero && zero.running) ? '' : 'disabled'} onclick="reconZero()" title="Seçili ürünlerin platformdaki stoğunu 0 yapar (satış durur). Canlı ilanları etkiler.">Platformda stoğu 0 yap (${n})</button>
       ${zline}
+    </div>`;
+  } else if (reconCur.tab === 'onlyPanel') {
+    const nOpen = Math.min(items.length, 200);
+    actions = `<div class="toolbar" style="gap:8px; margin:8px 0; align-items:center; flex-wrap:wrap;">
+      <button class="small" ${items.length ? '' : 'disabled'} onclick="reconOpenNewAll()" title="Listelenen ürünleri Ürün Aç sekmesinde toplu modda seçili açar">Listelenenleri toplu Ürün Aç'a aktar (${nOpen})</button>
+      <span class="muted" style="font-size:12px;">Aramayla aynı türden ürünleri daraltıp aktar; kategori/marka formdan hepsine aynı uygulanır.</span>
     </div>`;
   }
   body.innerHTML = stats + tabBar
@@ -3544,6 +3550,36 @@ function reconCsv() {
   a.download = `karsilastirma-${R.platform}-${reconCur.tab}.csv`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+/* ---------- Karşılaştır → Ürün Aç köprüsü ---------- */
+function reconOpenNewSetup(codes) {
+  const pid = reconPid();
+  const k = pid === 'koctas' ? 'kt' : pid;
+  showTab('tynew');
+  ['ty', 'hb', 'n11', 'cs', 'kt'].forEach(id => { const el = document.getElementById('tnP_' + id); if (el) el.checked = (id === k); });
+  tnPlat();
+  const b = tnBulkState();
+  if (codes.length === 1) {
+    if (b.on) tnBulkToggle();
+    tnPickProduct(codes[0]);
+  } else {
+    if (!b.on) tnBulkToggle();
+    document.getElementById('tnBulkAll').checked = true;
+    const q = document.getElementById('tnBulkQ'); if (q) q.value = '';
+    b.sel = new Set(codes);
+    tnBulkRender();
+  }
+  window.scrollTo(0, 0);
+}
+function reconOpenNew(code) { reconOpenNewSetup([code]); }
+function reconOpenNewAll() {
+  const R = reconCur.report; if (!R) return;
+  const q = reconCur.q.trim().toLocaleLowerCase('tr');
+  const items = q ? R.onlyPanel.items.filter(x => (x.name + ' ' + x.sku + ' ' + (x.code || '')).toLocaleLowerCase('tr').includes(q)) : R.onlyPanel.items;
+  const codes = items.map(x => x.code).filter(Boolean).slice(0, 200);
+  if (!codes.length) return;
+  reconOpenNewSetup(codes);
 }
 
 /* ---------- Trendyol ürün aç ---------- */
