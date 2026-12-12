@@ -1690,6 +1690,7 @@ async function csFlushStockQueue() {
     items = keep;
   }
   let ok = true;
+  let batchId = null;
   let message = skipped.length ? `Gönderildi (${skipped.length} kod Çiçeksepeti'nde kayıtlı olmadığı için atlandı: ${skipped.slice(0, 5).map((i) => i.stockCode).join(", ")})` : "Gönderildi";
   if (!items.length) {
     pushLog.push({ time: new Date().toISOString(), barcode: skipped.map((i) => i.stockCode).join(", "), name: `Çiçeksepeti toplu gönderim: ${skipped.length} kodun hiçbiri Çiçeksepeti'nde kayıtlı değil`, centralStock: null, trigger: "cs-toplu", results: { cs: { ok: false, message: "Kayıtlı olmayan kodlar atlandı" } } });
@@ -1700,7 +1701,7 @@ async function csFlushStockQueue() {
     // Doğrulandı (teşhis 25.11): POST /products/stock-price 404 verir; PUT /Products/price-and-stock 200 + batchId döner.
     const r = await axios.put(`https://${csHost()}/api/v1/Products/price-and-stock`, { items }, { headers: csHeaders(), timeout: 20000 });
     const bid = r.data?.batchId || r.data?.BatchId;
-    if (bid) message = `Gönderildi (işlem no: ${bid})`;
+    if (bid) { message = `Gönderildi (işlem no: ${bid})`; batchId = bid; }
   } catch (err) {
     ok = false;
     message = err.response?.data ? JSON.stringify(err.response.data).slice(0, 250) : err.message;
@@ -1719,8 +1720,33 @@ async function csFlushStockQueue() {
     results: { cs: ok ? { ok: true, message: skipped.length ? message : undefined } : { ok: false, message, failedSkus: items.map((i) => i.stockCode), kind: "stock" } },
   });
   persistPushLog();
-  return { ok, message, skipped: skipped.map((i) => i.stockCode) };
+  return { ok, message, batchId, skipped: skipped.map((i) => i.stockCode) };
 }
+
+// Çiçeksepeti toplu işlem sonucu: istek "kabul edildi" olsa da ürün bazında reddedilmiş olabilir.
+async function csBatchResult(batchId) {
+  try {
+    const r = await axios.get(`https://${csHost()}/api/v1/Products/batch-status/${encodeURIComponent(batchId)}`, { headers: csHeaders(), timeout: 20000, validateStatus: () => true });
+    const d = r.data || {};
+    const items = d.items || d.Items || [];
+    const bad = [];
+    const counts = {};
+    items.forEach((i) => {
+      const st = String(i.status || i.Status || "?");
+      counts[st] = (counts[st] || 0) + 1;
+      const reasons = (i.failureReasons || i.FailureReasons || i.errors || []).map((x) => (typeof x === "string" ? x : x.message || x.Message || JSON.stringify(x)));
+      if (reasons.length || /fail|error|hata|red/i.test(st)) bad.push({ sku: String(i.stockCode || i.StockCode || "?"), message: reasons.join("; ").slice(0, 200) || st });
+    });
+    return { http: r.status, status: String(d.status || d.Status || ""), counts, bad, raw: items.length ? undefined : JSON.stringify(d).slice(0, 400) };
+  } catch (e) {
+    return { error: e.response?.data ? JSON.stringify(e.response.data).slice(0, 250) : e.message };
+  }
+}
+app.get("/api/cs/batch-result", requireAuth, async (req, res) => {
+  const id = String(req.query.id || "").trim();
+  if (!/^[\w-]{8,80}$/.test(id)) return res.status(400).json({ ok: false, error: "Geçersiz işlem no." });
+  res.json({ ok: true, ...(await csBatchResult(id)) });
+});
 
 // Birden çok ürünü tek seferde kuyruğa atar; pencere açıksa HEMEN tek istekle gönderir, değilse
 // kalan süre sonunda toplu gönderilir (tek tek göndermek ilk ürünü gönderip kalanı 10 dk bekletir).
@@ -5205,6 +5231,7 @@ app.post("/api/reconcile/fix", requireAuth, (req, res) => {
     const n11Tasks = [];
     let csFlushed = true;
     let csNote = "";
+    let csBatchId = null;
     if (platform === "cs") {
       const items = list.map((sk) => {
         const it = bySku.get(sk);
@@ -5214,6 +5241,7 @@ app.post("/api/reconcile/fix", requireAuth, (req, res) => {
       });
       const r = await pushManyToCiceksepeti(items);
       csFlushed = !!r.flushed;
+      csBatchId = r.batchId || null;
       const skip = new Set(r.skipped || []);
       list.forEach((sk) => {
         if (skip.has(sk)) z.failed.push({ sku: sk, message: "Çiçeksepeti'nde kayıtlı değil (atlandı)" });
@@ -5254,6 +5282,15 @@ app.post("/api/reconcile/fix", requireAuth, (req, res) => {
     // yeniden çekip gerçekten eşitlenip eşitlenmediğini doğruluyoruz.
     z.notes = [];
     if (csNote) z.notes.push(csNote);
+    if (platform === "cs" && csBatchId) {
+      await sleepMs(20000); // Çiçeksepeti toplu işlemi arka planda işler
+      const br = await csBatchResult(csBatchId);
+      if (br.error) z.notes.push(`Çiçeksepeti işlem sonucu (${csBatchId}) alınamadı: ${br.error}`);
+      else {
+        z.notes.push(`Çiçeksepeti işlem no ${csBatchId}: durum ${br.status || "?"}${Object.keys(br.counts).length ? " — " + Object.entries(br.counts).map(([k, v]) => `${k}×${v}`).join(", ") : ""}${br.raw ? " — ham yanıt: " + br.raw : ""}`);
+        br.bad.forEach((b) => { z.failed.push({ sku: b.sku, message: "Çiçeksepeti reddetti: " + b.message }); okSkus.delete(b.sku); });
+      }
+    }
     z.phase = "verifying";
     if (platform !== "cs") await sleepMs(["ty", "n11"].includes(platform) ? 45000 : 10000);
     const stCount = {};
