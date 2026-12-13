@@ -5199,7 +5199,7 @@ app.post("/api/reconcile/fix", requireAuth, (req, res) => {
   const pl = PLATFORMS.find((p) => p.id === platform);
   const job = reconJobs[platform];
   if (!pl || !job || job.status !== "done" || !job.report || !job.rows) return res.status(400).json({ ok: false, error: "Önce karşılaştırmayı çalıştır." });
-  if (!["stock", "price-push", "price-pull"].includes(type)) return res.status(400).json({ ok: false, error: "Geçersiz işlem." });
+  if (!["stock", "price-push", "price-pull", "price-step"].includes(type)) return res.status(400).json({ ok: false, error: "Geçersiz işlem." });
   if (reconZeroJobs[platform]?.running) return res.status(409).json({ ok: false, error: "Bu platformda başka bir işlem çalışıyor." });
   if (!Array.isArray(skus) || !skus.length) return res.status(400).json({ ok: false, error: "Ürün seçilmedi." });
   const listKey = type === "stock" ? "stockDiff" : "priceDiff";
@@ -5207,7 +5207,19 @@ app.post("/api/reconcile/fix", requireAuth, (req, res) => {
   const list = [...new Set(skus.map((s) => String(s).trim()))].filter((s) => bySku.has(s));
   if (!list.length) return res.status(400).json({ ok: false, error: "Seçilen ürünler listede yok." });
   if (type !== "price-pull" && list.length > 100) return res.status(400).json({ ok: false, error: "Tek seferde en fazla 100 ürün gönderilebilir." });
-  const label = type === "stock" ? "stok platforma gönderildi" : type === "price-push" ? "fiyat platforma gönderildi" : "fiyat panele alındı";
+  const pct = Math.min(90, Math.max(1, Number(req.body?.pct) || 25));
+  // "price-step": platformdaki fiyatı %pct aşağı çeker (panel fiyatının altına inmez). N11 gibi platformlar büyük
+  // fiyat düşüşlerini tek seferde kabul etmediği için kademeli düşürmek içindir; fark kalırsa tekrar çalıştırılır.
+  const stepPrice = (sku, it) => {
+    const row = job.rows.find((r) => String(r.barcode || "").trim() === sku);
+    const cur = Number(row?.price) || 0;
+    const panelP = Number(products[it.code]?.prices?.[platform]) || 0;
+    if (!(cur > 0)) return { err: "platform fiyatı okunamadı" };
+    const target = Math.max(panelP, Math.round(cur * (1 - pct / 100) * 100) / 100);
+    if (!(target < cur)) return { err: "platform fiyatı zaten panel fiyatında veya altında" };
+    return { target };
+  };
+  const label = type === "price-step" ? `fiyat %${pct} aşağı çekildi` : type === "stock" ? "stok platforma gönderildi" : type === "price-push" ? "fiyat platforma gönderildi" : "fiyat panele alındı";
 
   if (type === "price-pull") {
     let n = 0;
@@ -5237,8 +5249,13 @@ app.post("/api/reconcile/fix", requireAuth, (req, res) => {
         const it = bySku.get(sk);
         if (type === "stock") return { sku: sk, qty: Number(products[resolveRoot(it.code)]?.centralStock) || 0 };
         const row = job.rows.find((r) => String(r.barcode || "").trim() === sk);
+        if (type === "price-step") { const st = stepPrice(sk, it); return { sku: sk, qty: Number(row?.stock) || 0, price: st.target || 0, err: st.err }; }
         return { sku: sk, qty: Number(row?.stock) || 0, price: Number(products[it.code]?.prices?.cs) || 0 };
       });
+      const stepBad = items.filter((i) => i.err);
+      stepBad.forEach((i) => z.failed.push({ sku: i.sku, message: i.err }));
+      for (let k = items.length - 1; k >= 0; k--) if (items[k].err) { list.splice(list.indexOf(items[k].sku), 1); items.splice(k, 1); }
+      if (!items.length) { z.done = z.total; z.phase = "done"; z.running = false; z.finishedAt = new Date().toISOString(); return; }
       const r = await pushManyToCiceksepeti(items);
       csFlushed = !!r.flushed;
       csBatchId = r.batchId || null;
@@ -5263,8 +5280,10 @@ app.post("/api/reconcile/fix", requireAuth, (req, res) => {
           r = await pl.pushStock(list[i], central);
           if (r && r.ok && products[it.code]) products[it.code].stocks[platform] = central;
         } else {
-          const price = Number(products[it.code]?.prices?.[platform]) || 0;
-          if (!(price > 0)) r = { ok: false, message: "panelde fiyat yok" };
+          let price = Number(products[it.code]?.prices?.[platform]) || 0;
+          if (type === "price-step") { const st = stepPrice(list[i], it); if (st.err) price = -1, r = { ok: false, message: st.err }; else price = st.target; }
+          if (price === -1) { /* yukarıda hata atandı */ }
+          else if (!(price > 0)) r = { ok: false, message: "panelde fiyat yok" };
           else {
             r = await pushListingToPlatform(platform, list[i], Number(row?.stock) || 0, price);
           }
