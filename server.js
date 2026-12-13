@@ -5505,7 +5505,6 @@ app.post("/api/ty/new/create", requireAuth, tyNewGuard, async (req, res) => {
   const brandId = parseInt(b.brandId, 10), categoryId = parseInt(b.categoryId, 10), cargoCompanyId = parseInt(b.cargoCompanyId, 10);
   if (!(brandId > 0)) errs.push("Marka seçilmedi.");
   if (!(categoryId > 0)) errs.push("Kategori seçilmedi.");
-  if (!(cargoCompanyId > 0)) errs.push("Kargo firması ID'si girilmedi.");
   const quantity = Math.max(0, Math.floor(num(b.quantity)));
   const salePrice = Math.round(num(b.salePrice) * 100) / 100;
   const listPrice = Math.round(num(b.listPrice || b.salePrice) * 100) / 100;
@@ -5532,17 +5531,21 @@ app.post("/api/ty/new/create", requireAuth, tyNewGuard, async (req, res) => {
   const item = {
     barcode, title, productMainId, brandId, categoryId, quantity,
     stockCode: String(b.stockCode || barcode).trim().slice(0, 100),
-    dimensionalWeight, description, currencyType: "TRY", listPrice, salePrice, vatRate, cargoCompanyId,
+    dimensionalWeight, description, listPrice, salePrice, vatRate,
     images: images.map((url) => ({ url })),
     attributes,
   };
+  // Trendyol Ürün V2: currencyType ve cargoCompanyId kalktı; kargo isteğe bağlı "cargoProviders" (kargo firması kodu) ile verilir.
+  // Verilmezse Trendyol satıcının varsayılan kargo ayarını kullanır.
+  if (String(b.cargoProviders || "").trim()) item.cargoProviders = String(b.cargoProviders).trim();
   const dd = parseInt(b.deliveryDuration, 10);
   if (dd === 0 || dd === 1) item.deliveryOption = { deliveryDuration: dd };
   if (parseInt(b.shipmentAddressId, 10) > 0) item.shipmentAddressId = parseInt(b.shipmentAddressId, 10);
   if (parseInt(b.returningAddressId, 10) > 0) item.returningAddressId = parseInt(b.returningAddressId, 10);
 
   try {
-    const r = await tyApi("post", "/integration/product/sellers/{sellerId}/products", { data: { items: [item] } });
+    // Eski /products (v1) uç noktası Trendyol tarafından kapatılıyor (UPGRADE_REQUIRED); Ürün V2 kullanılır.
+    const r = await tyApi("post", "/integration/product/sellers/{sellerId}/v2/products", { data: { items: [item] } });
     const batchRequestId = r.data?.batchRequestId || null;
     tyNewBatches.unshift({ batchRequestId, barcode, title, time: new Date().toISOString() });
     tyNewBatches.length = Math.min(tyNewBatches.length, 30);
