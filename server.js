@@ -1705,6 +1705,23 @@ async function csFlushStockQueue() {
   } catch (err) {
     ok = false;
     message = err.response?.data ? JSON.stringify(err.response.data).slice(0, 250) : err.message;
+    // "Limit aşımı! ... Kalan Süre: N saniye": Çiçeksepeti bu uca belirli aralıkla izin veriyor. Hata verip kaybetmek yerine
+    // ürünleri kuyruğa geri koyup kalan süre dolunca otomatik gönder.
+    const lim = /Limit a[sş][ıi]m[ıi]/i.test(message) && /Kalan S[üu]re:\s*(\d+)/i.exec(message);
+    if (lim) {
+      const waitMs = (Number(lim[1]) + 10) * 1000;
+      items.forEach((i) => {
+        if (!csStockQueue.has(i.stockCode)) csStockQueue.set(i.stockCode, { qty: i.stockQuantity, price: i.salesPrice });
+      });
+      persistCsQueue();
+      csLastPushAt = Date.now() - CS_STOCK_RATE_LIMIT_MS + waitMs;
+      persistCsLastPush();
+      csScheduleFlush(waitMs);
+      const waitMin = Math.max(1, Math.ceil(waitMs / 60000));
+      pushLog.push({ time: new Date().toISOString(), barcode: items.map((i) => i.stockCode).join(", "), name: `${items.length} ürün (Çiçeksepeti limit: ${waitMin} dk sonra otomatik gönderilecek)`, centralStock: null, trigger: "cs-toplu", results: { cs: { ok: true, message: "Limit aşımı — kuyruğa alındı" } } });
+      persistPushLog();
+      return { ok: true, queued: true, waitMin, message: `Çiçeksepeti limiti: ${waitMin} dk sonra otomatik gönderilecek`, skipped: [] };
+    }
     if (err.response?.status === 404) {
       message += " [404: uç bulunamadı ya da stok kodu tanınmadı — /api/diag/push-test?platform=cs&sku=KOD&qty=N ile teşhis et]";
       csLastPushAt = csPrevPushAt;
@@ -5257,7 +5274,7 @@ app.post("/api/reconcile/fix", requireAuth, (req, res) => {
       for (let k = items.length - 1; k >= 0; k--) if (items[k].err) { list.splice(list.indexOf(items[k].sku), 1); items.splice(k, 1); }
       if (!items.length) { z.done = z.total; z.phase = "done"; z.running = false; z.finishedAt = new Date().toISOString(); return; }
       const r = await pushManyToCiceksepeti(items);
-      csFlushed = !!r.flushed;
+      csFlushed = !!r.flushed && !r.queued;
       csBatchId = r.batchId || null;
       const skip = new Set(r.skipped || []);
       list.forEach((sk) => {
@@ -5266,7 +5283,7 @@ app.post("/api/reconcile/fix", requireAuth, (req, res) => {
         else okSkus.add(sk);
       });
       z.done = list.length;
-      if (!r.flushed && r.ok) csNote = `Çiçeksepeti stoğu 10 dakikada bir toplu kabul ediyor: ${list.length} ürün kuyruğa alındı, en geç ${r.waitMin} dk içinde gönderilecek. Gönderildikten sonra Karşılaştır'ı tekrar çalıştır.`;
+      if ((!r.flushed || r.queued) && r.ok) csNote = `Çiçeksepeti stoğu 10 dakikada bir toplu kabul ediyor: ${list.length} ürün kuyruğa alındı, en geç ${r.waitMin} dk içinde otomatik gönderilecek (pencereyi açık bırakman gerekmez). Gönderildikten sonra Karşılaştır'ı tekrar çalıştır.`;
     }
     for (let i = 0; platform !== "cs" && i < list.length; i++) {
       if (i > 0) await sleepMs(delay);
@@ -6322,7 +6339,7 @@ async function autoReconcileRun(trigger = "otomatik") {
         if (pid === "cs") {
           const r = await pushManyToCiceksepeti(list.map((d) => ({ sku: d.sku, qty: Number(products[resolveRoot(d.code)]?.centralStock) || 0 })));
           if (r.ok) res.sent = list.length - (r.skipped || []).length; else { res.failed = list.length; failed.push(String(r.message || "hata").slice(0, 120)); list.forEach((d) => failedSkus.push(d.sku)); }
-          res.status = r.ok ? (r.flushed ? "gönderildi" : `kuyruğa alındı (en geç ${r.waitMin} dk)`) : "hata";
+          res.status = r.ok ? ((r.flushed && !r.queued) ? "gönderildi" : `kuyruğa alındı (en geç ${r.waitMin} dk)`) : "hata";
         } else {
           for (let i = 0; i < list.length; i++) {
             if (i > 0) await sleepMs(400);
@@ -6786,7 +6803,7 @@ app.post("/api/push-log/retry", requireAuth, async (req, res) => {
       if (platform === "cs" && items.length) {
         const r = await pushManyToCiceksepeti(items.map((i) => ({ sku: i.sku, qty: i.qty })));
         if (!r.ok) items.forEach((i) => failed.push({ sku: i.sku, message: String(r.message || "hata").slice(0, 120) }));
-        else { sent = items.length - (r.skipped || []).length; (r.skipped || []).forEach((sk) => failed.push({ sku: sk, message: "Çiçeksepeti'nde kayıtlı değil" })); if (!r.flushed) queuedNote = ` (Çiçeksepeti 10 dk kuralı: en geç ${r.waitMin} dk içinde gönderilecek)`; }
+        else { sent = items.length - (r.skipped || []).length; (r.skipped || []).forEach((sk) => failed.push({ sku: sk, message: "Çiçeksepeti'nde kayıtlı değil" })); if (!r.flushed || r.queued) queuedNote = ` (Çiçeksepeti 10 dk kuralı: en geç ${r.waitMin} dk içinde gönderilecek)`; }
       } else {
         for (let i = 0; i < items.length; i++) {
           if (i > 0) await sleepMs(400);
