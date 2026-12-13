@@ -3439,8 +3439,8 @@ function reconRender(zero) {
     head = '<th></th><th>SKU/Barkod</th><th>Ad</th><th>Platform stok</th><th>Fiyat</th>';
     rowFn = x => `<tr><td><input type="checkbox" ${reconCur.sel.has(x.sku) ? 'checked' : ''} onchange="reconToggle('${escAttr(x.sku)}', this.checked)"></td><td style="font-family:monospace;">${escHtml(x.sku)}</td><td>${escHtml(x.name)}</td><td>${x.stock}</td><td>${x.price ?? ''}</td></tr>`;
   } else if (reconCur.tab === 'onlyPanel') {
-    head = '<th>Ürün kodu</th><th>Platform SKU</th><th>Ad</th><th>Panelde son bilinen stok</th>';
-    rowFn = x => `<tr><td style="font-family:monospace;">${escHtml(x.code)}</td><td style="font-family:monospace;">${escHtml(x.sku)}</td><td>${escHtml(x.name)}</td><td>${x.panelStock}</td></tr>`;
+    head = '<th></th><th>Ürün kodu</th><th>Platform SKU</th><th>Ad</th><th>Panelde son bilinen stok</th>';
+    rowFn = x => `<tr><td><input type="checkbox" ${reconCur.sel.has(x.sku) ? 'checked' : ''} onchange="reconToggle('${escAttr(x.sku)}', this.checked)"></td><td style="font-family:monospace;">${escHtml(x.code)}</td><td style="font-family:monospace;">${escHtml(x.sku)}</td><td>${escHtml(x.name)}</td><td>${x.panelStock}</td></tr>`;
   } else {
     head = '<th></th><th>Ürün kodu</th><th>Ad</th><th>Panel</th><th>Platform</th>';
     rowFn = x => `<tr><td><input type="checkbox" ${reconCur.sel.has(x.sku) ? 'checked' : ''} onchange="reconToggle('${escAttr(x.sku)}', this.checked)"></td><td style="font-family:monospace;">${escHtml(x.code)}</td><td>${escHtml(x.name)}</td><td>${x.panel}</td><td>${x.platform}</td></tr>`;
@@ -3460,6 +3460,10 @@ function reconRender(zero) {
       <button class="small" ${n && !busy ? '' : 'disabled'} onclick="reconFix('price-push')" title="Panel fiyatını platforma gönderir; platformdaki stok değişmez">Panel fiyatını platforma gönder (${n})</button>
       <span style="display:inline-flex; align-items:center; gap:4px;"><button class="small" ${n && !busy ? '' : 'disabled'} onclick="reconFix('price-step')" title="Seçili ürünlerin PLATFORM fiyatını yüzde kadar aşağı çeker (panel fiyatının altına inmez). N11 büyük düşüşleri tek seferde kabul etmediği için kademeli düşürmeye yarar; fark kalırsa tekrar bas.">Platform fiyatlarını %</button><input id="reconStepPct" type="number" min="1" max="90" value="${reconStepPct}" style="width:56px;" oninput="reconStepPct=this.value"><span class="muted">aşağı çek (${n})</span></span>
       <button class="ghost small" ${n ? '' : 'disabled'} onclick="reconFix('price-pull')" title="Platformdaki fiyatı panele yazar; platforma bir şey gönderilmez">Platform fiyatını panele al (${n})</button>${zline}</div>`;
+  } else if (reconCur.tab === 'onlyPanel') {
+    actions = `<div class="toolbar" style="gap:8px; margin:8px 0; align-items:center; flex-wrap:wrap;">${selBar}
+      <button class="small" ${n ? '' : 'disabled'} onclick="reconToNewProduct()" title="Seçili ürünleri Ürün Aç sekmesinin toplu moduna taşır; bu platform seçili gelir. Kategori/marka/özellikleri orada belirleyip gönderirsin.">Seçilenleri ${escHtml(pm.name)}'a yeni ürün olarak gönder (${n})</button>
+      <span class="muted" style="font-size:12px;">Ürün Aç ekranı bu ürünlerle hazır açılır; kategori vb. seçip gönderirsin.</span></div>`;
   } else if (isOP) {
     actions = `<div class="toolbar" style="gap:8px; margin:8px 0; align-items:center; flex-wrap:wrap;">
       <button class="ghost small" onclick="reconSelAll(true)">Görünenlerin hepsini seç</button>
@@ -3488,6 +3492,23 @@ function reconSelAll(on) {
   L.filter(x => !q || (x.name + ' ' + x.sku).toLocaleLowerCase('tr').includes(q)).forEach(x => on ? reconCur.sel.add(x.sku) : reconCur.sel.delete(x.sku));
   if (!on && !q) reconCur.sel.clear();
   reconCur._focusQ = false; reconRender(reconCur._zero);
+}
+
+function reconToNewProduct() {
+  const codes = (reconCur.report.onlyPanel.items || []).filter(x => reconCur.sel.has(x.sku)).map(x => x.code);
+  if (!codes.length) return;
+  const pid = reconPid() === 'koctas' ? 'kt' : reconPid();
+  ['ty', 'hb', 'n11', 'cs', 'kt'].forEach(id => { const e = document.getElementById('tnP_' + id); if (e) e.checked = id === pid; });
+  showTab('tynew');
+  tnPlat();
+  const b = tnBulkState();
+  if (!b.on) tnBulkToggle();
+  const all = document.getElementById('tnBulkAll'); if (all) all.checked = true;
+  const q = document.getElementById('tnBulkQ'); if (q) q.value = '';
+  b.sel = new Set(codes);
+  tnBulkRender();
+  toast(codes.length + ' ürün Ürün Aç toplu moduna aktarıldı — kategori/marka bilgilerini doldurup gönder.');
+  document.getElementById('tnBulkPane')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 async function reconImport(all) {
