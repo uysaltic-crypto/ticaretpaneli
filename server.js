@@ -4146,6 +4146,19 @@ function removeCustomImageFile(p) {
   try { fs.unlinkSync(file); } catch (_) {}
 }
 
+// Yeni ürün açarken (Ürün Aç) bilgisayardan seçilen resmi kaydeder ve herkese açık adresini döner.
+// Pazaryerleri görseli https adresinden indirdiği için /product-images/ yolundan servis edilir.
+app.post("/api/new-product-image", requireAuth, (req, res) => {
+  const m = /^data:image\/(png|jpe?g|webp|gif);base64,([A-Za-z0-9+/=]+)$/i.exec(String(req.body?.dataUrl || ""));
+  if (!m) return res.status(400).json({ ok: false, error: "Geçersiz resim (png, jpg, webp veya gif olmalı)." });
+  const buf = Buffer.from(m[2], "base64");
+  if (!buf.length || buf.length > 3 * 1024 * 1024) return res.status(400).json({ ok: false, error: "Resim en fazla 3 MB olabilir." });
+  const ext = m[1].toLowerCase().replace("jpeg", "jpg");
+  const name = "new-" + crypto.createHash("sha1").update(String(Date.now()) + Math.random()).digest("hex").slice(0, 20) + "." + ext;
+  try { fs.writeFileSync(path.join(IMG_DIR, name), buf); } catch (e) { return res.status(500).json({ ok: false, error: "Resim kaydedilemedi: " + e.message }); }
+  res.json({ ok: true, path: "/product-images/" + name });
+});
+
 app.post("/api/products/:code/image", requireAuth, (req, res) => {
   const p = products[req.params.code];
   if (!p) return res.status(404).json({ ok: false, error: "Ürün bulunamadı." });
