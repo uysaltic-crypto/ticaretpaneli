@@ -3846,7 +3846,9 @@ async function tnKtPickCat(i) {
     const f = a.valuesList
       ? `<select data-kattr="${escAttr(a.code)}" data-vl="${escAttr(a.valuesList)}" class="tn-attr" onfocus="tnKtLoadVals(this)"><option value="">— seç (liste açılınca yüklenir) —</option></select>`
       : `<input data-kattr="${escAttr(a.code)}" class="tn-in" placeholder="${escAttr(a.example || a.type)}">`;
-    return `<label title="${escAttr(a.description)}">${escHtml(a.label)} <span class="muted">[${escHtml(a.code)}]</span>${a.required ? ' <b style="color:var(--danger)">*</b>' : ''}${f}</label>`;
+    const isImg = /^image_?\d+$/i.test(String(a.code)) || /^resim\s*\d+/i.test(String(a.label || ''));
+    const pick = isImg ? `<span onclick="event.stopPropagation();" style="display:block; margin-top:3px;"><label class="ghost small" style="display:inline-block; padding:3px 9px; cursor:pointer; border:1px solid var(--border); border-radius:6px; font-size:11px;">Bilgisayardan seç<input type="file" accept="image/*" style="display:none" onchange="tnKtPickImg('${escAttr(a.code)}', this)"></label></span>` : '';
+    return `<label title="${escAttr(a.description)}">${escHtml(a.label)} <span class="muted">[${escHtml(a.code)}]</span>${a.required ? ' <b style="color:var(--danger)">*</b>' : ''}${f}${pick}</label>`;
   }).join('') + '</div>';
   tnKtFill(false);
 }
@@ -3857,6 +3859,22 @@ async function tnKtLoadVals(sel) {
   if (!d.ok) { sel.dataset.loaded = ''; toast(d.error || 'Değerler alınamadı'); return; }
   const cur = sel.value;
   sel.innerHTML = '<option value="">— seç —</option>' + d.values.map(v => `<option value="${escAttr(v.code)}"${v.code === cur ? ' selected' : ''}>${escHtml(v.label)}</option>`).join('');
+}
+async function tnKtPickImg(code, input) {
+  const f = input.files && input.files[0];
+  const el = document.querySelector(`[data-kattr="${code}"]`);
+  if (!f || !el) return;
+  if (!/^image\//.test(f.type)) { toast('Lütfen resim dosyası seç.'); return; }
+  const lab = input.closest('label'); const old = lab.firstChild.textContent; lab.firstChild.textContent = 'Yükleniyor…';
+  try {
+    const dataUrl = await imgShrink(f, 1600);
+    const r = await fetch('/api/new-product-image', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dataUrl }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.ok) { toast(d.error || 'Yüklenemedi'); return; }
+    el.value = location.origin + d.path;
+    toast('Resim yüklendi.');
+  } catch (e) { toast(e.message); }
+  finally { lab.firstChild.textContent = old; input.value = ''; }
 }
 function tnKtFill(force) {
   const g = id => document.getElementById(id).value.trim();
