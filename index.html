@@ -449,6 +449,12 @@
             <label class="ghost small" style="display:inline-block; padding:4px 10px; cursor:pointer; border:1px solid var(--border); border-radius:6px;" title="Dosya adı ürün kodu olsun: 4530001234.jpg, aynı ürüne birden çok resim için 4530001234_1.jpg, 4530001234_2.jpg. Birden çok dosyayı birlikte seçebilirsin.">Resimleri bilgisayardan yükle (dosya adına göre)<input type="file" accept="image/*" multiple style="display:none" onchange="tnBulkMatchFiles(this)"></label>
             <span class="muted" id="tnBulkCount" style="font-size:12px;"></span>
           </div>
+          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:6px; font-size:12px;" title="Platformlarda kullanılacak stok kodu / barkod. Boş bırakırsan panel ürün kodu aynen kullanılır. Satırdaki kutudan tek tek de değiştirebilirsin.">
+            <span class="muted">Stok kodu:</span>
+            <input id="tnBulkPre" class="tn-in" placeholder="başına ekle (örn. NSP-)" style="width:150px; margin:0;" oninput="tnBulkCodeOpts()">
+            <input id="tnBulkSuf" class="tn-in" placeholder="sonuna ekle" style="width:120px; margin:0;" oninput="tnBulkCodeOpts()">
+            <span class="muted">— satırdaki kutudan ürün bazında da değiştirebilirsin</span>
+          </div>
           <div class="muted" id="tnBulkImgInfo" style="font-size:12px; margin-bottom:6px;"></div>
           <div id="tnBulkList" style="max-height:260px; overflow:auto; border:1px solid var(--border); border-radius:8px; padding:4px 8px;"></div>
         </div>
@@ -3750,9 +3756,37 @@ async function tnHbPickCat(i) {
     const f = isEnum
       ? `<select data-hattr="${escAttr(a.id)}" data-enum="1" class="tn-attr" onfocus="tnHbLoadVals(this)"><option value="">— seç (liste açılınca yüklenir) —</option></select>`
       : `<input data-hattr="${escAttr(a.id)}" class="tn-in" placeholder="değer yaz">`;
+    const hk = !isEnum && tnHbCommonKey(a.id);
+    if (hk) {
+      const isImg = /^image\d+$/i.test(a.id);
+      const pick = isImg ? `<span onclick="event.stopPropagation();" style="display:block; margin-top:3px;"><label class="ghost small" style="display:inline-block; padding:3px 9px; cursor:pointer; border:1px solid var(--border); border-radius:6px; font-size:11px;">Bilgisayardan seç<input type="file" accept="image/*" multiple style="display:none" onchange="tnPickImages(this)"></label></span>` : '';
+      return `<label title="Ortak alanlardan otomatik gelir">${escHtml(a.name || a.id)}${a.required ? ' <b style="color:var(--danger)">*</b>' : ''} <span class="muted">(otomatik)</span><input data-hattr="${escAttr(a.id)}" data-hcommon="${hk}" class="tn-in" disabled>${pick}</label>`;
+    }
     return `<label>${escHtml(a.name || a.id)}${a.required ? ' <b style="color:var(--danger)">*</b>' : ''}${isEnum ? ' <span class="muted">(liste)</span>' : ''}${f}</label>`;
   }).join('') + '</div>';
+  tnHbFill();
 }
+// Hepsiburada şablonunda ortak formdan gelen alanlar (ad, açıklama, resimler, fiyat, stok...). Sunucu bunları zaten
+// ortak alanlardan gönderiyor; burada gösterilir (otomatik doldurulur, elle değiştirilmez) ve "zorunlu eksik" sayılmaz.
+function tnHbCommonKey(id) {
+  const k = String(id || '').toLowerCase();
+  const m = /^image(\d+)$/.exec(k);
+  if (m && Number(m[1]) <= 5) return 'img' + m[1];
+  return { urunadi: 'title', urunaciklamasi: 'desc', merchantsku: 'barcode', varyantgroupid: 'main', kg: 'desi', price: 'sale', stock: 'qty', tax_vat_rate: 'vat', garantisuresi: 'war', marka: 'brand', barcode: 'ean' }[k] || '';
+}
+function tnHbFill() {
+  const g = id => (document.getElementById(id)?.value || '').trim();
+  const bulk = document.body.classList.contains('tn-bulk-on');
+  const imgs = g('tnImgs').split(/\s+/).filter(Boolean);
+  const src = { title: g('tnTitle'), desc: g('tnDesc'), barcode: g('tnBarcode').toUpperCase(), main: (g('tnMain') || g('tnBarcode')).toUpperCase(), desi: g('tnDesi'), sale: g('tnSale'), qty: g('tnQty'), vat: g('tnVat'), war: g('tnHbWar'), brand: g('tnHbBrand'), ean: g('tnHbEan') };
+  document.querySelectorAll('[data-hcommon]').forEach(el => {
+    const k = el.dataset.hcommon;
+    let v = /^img\d$/.test(k) ? (imgs[Number(k.slice(3)) - 1] || '') : (src[k] || '');
+    if (bulk) v = '(her üründen alınır)';
+    el.value = v;
+  });
+}
+document.addEventListener('input', e => { if (e.target && /^(tnTitle|tnDesc|tnImgs|tnBarcode|tnMain|tnDesi|tnSale|tnQty|tnVat|tnHbWar|tnHbBrand|tnHbEan)$/.test(e.target.id)) tnHbFill(); });
 async function tnHbLoadVals(sel) {
   if (sel.dataset.loaded || !tn.hbCat) return;
   sel.dataset.loaded = '1';
@@ -3954,13 +3988,14 @@ async function tnSubmit() {
   if (!wantTy && !wantHb && !wantCs && !wantN11 && !wantKt) { tnMsg('En az bir platform işaretle.'); return; }
   const common = tnCollect();
   const hbCollected = [];
-  document.querySelectorAll('[data-hattr]').forEach(el => { if (el.value.trim()) hbCollected.push({ id: el.dataset.hattr, value: el.value.trim() }); });
+  tnHbFill();
+  document.querySelectorAll('[data-hattr]').forEach(el => { if (el.dataset.hcommon) return; if (el.value.trim()) hbCollected.push({ id: el.dataset.hattr, value: el.value.trim() }); });
   if (wantTy) {
     const missing = tn.attrs.filter(a => a.required && !common.attributes.some(x => x.attributeId === a.id)).map(a => a.name);
     if (missing.length) { tnMsg('Trendyol — zorunlu özellik eksik: ' + missing.join(', ')); return; }
   }
   if (wantHb) {
-    const missing = tn.hbAttrs.filter(a => a.required && !hbCollected.some(x => x.id === a.id)).map(a => a.name || a.id);
+    const missing = tn.hbAttrs.filter(a => a.required && !tnHbCommonKey(a.id) && !hbCollected.some(x => x.id === a.id)).map(a => a.name || a.id);
     if (missing.length) { tnMsg('Hepsiburada — zorunlu özellik eksik: ' + missing.join(', ')); return; }
   }
   const ktValues = {};
@@ -3999,6 +4034,21 @@ async function tnSubmit() {
 }
 
 /* ---------------- Ürün Aç: toplu mod ---------------- */
+// Toplu yeni üründe platformlara gidecek stok kodu / barkod: ürün bazında elle değiştirilmişse o, yoksa önek + panel kodu + sonek.
+function tnBulkNewCode(p) {
+  const b = tnBulkState();
+  const o = b.codes && b.codes[p.code];
+  if (o) return o;
+  const pre = (document.getElementById('tnBulkPre')?.value || '').trim(), suf = (document.getElementById('tnBulkSuf')?.value || '').trim();
+  return (pre + p.code + suf).replace(/\s+/g, '');
+}
+function tnBulkSetCode(code, v) {
+  const b = tnBulkState(); b.codes = b.codes || {};
+  v = String(v || '').trim().replace(/\s+/g, '');
+  if (!v || v === code) delete b.codes[code]; else b.codes[code] = v;
+  tnBulkRender();
+}
+function tnBulkCodeOpts() { const b = tnBulkState(); clearTimeout(b._ct); b._ct = setTimeout(tnBulkRender, 300); }
 function tnBulkState() { if (!tn.bulk) tn.bulk = { on: false, sel: new Set(), imgs: {} }; if (!tn.bulk.imgs) tn.bulk.imgs = {}; return tn.bulk; }
 function tnBulkToggle() {
   const b = tnBulkState();
@@ -4008,7 +4058,7 @@ function tnBulkToggle() {
   document.body.classList.toggle('tn-bulk-on', !!b.on);
   document.getElementById('tnBulkCommonNote').style.display = b.on ? '' : 'none';
   document.getElementById('tnDescSameBox').style.display = b.on ? '' : 'none';
-  tnDescSameChange();
+  tnDescSameChange(); tnHbFill();
   tnBulkUpdateBtn();
   if (b.on) tnBulkRender();
 }
@@ -4078,6 +4128,7 @@ async function tnPickImages(input) {
     } catch (e) { toast(`${list[i].name}: ${e.message}`); }
   }
   ta.value = cur.join('\n');
+  tnHbFill();
   const skipped = list.length - n;
   info.textContent = (n ? `${n} resim yüklendi (toplam ${cur.length}/${TN_MAX_IMGS})` : '') + (cur.length >= TN_MAX_IMGS && skipped > 0 ? ` — en fazla ${TN_MAX_IMGS} resim eklenebilir` : '');
   input.value = '';
@@ -4154,7 +4205,7 @@ function tnBulkRender() {
   box.innerHTML = list.slice(0, 300).map(p => {
     const imgs = tnBulkImgs(p), noImg = !imgs.length, noPrice = !tnBulkPrice(p, 'ty');
     const upN = (tnBulkState().imgs[p.code] || []).length;
-    return `<label style="display:flex; gap:8px; align-items:center; padding:3px 0; cursor:pointer; font-size:12px;"><input type="checkbox" ${b.sel.has(p.code) ? 'checked' : ''} onchange="tnBulkToggleOne('${escAttr(p.code)}', this.checked)"> <span style="flex:1;">${escHtml(p.name || '')} <span class="muted" style="font-family:monospace;">${escHtml(p.code)}</span></span>${noImg ? '' : `<img src="${escAttr(imgs[0])}" style="width:28px; height:28px; object-fit:cover; border-radius:4px;" onerror="this.style.display='none'">`}<span class="muted" style="font-size:11px; white-space:nowrap;">${upN ? upN + ' resim' : ''}</span><span style="min-width:62px; text-align:right; font-weight:600; ${(Number(p.centralStock) || 0) > 0 ? '' : 'color:var(--danger);'}">stok: ${Number(p.centralStock) || 0}</span>${noImg ? '<span class="muted" style="color:var(--danger);">görsel yok</span>' : ''}${noPrice ? '<span class="muted" style="color:var(--danger);">fiyat yok</span>' : ''}<span onclick="event.preventDefault(); event.stopPropagation();" style="white-space:nowrap;"><label class="ghost small" style="display:inline-block; padding:2px 8px; cursor:pointer; border:1px solid var(--border); border-radius:6px; font-size:11px;">${upN ? 'Değiştir' : 'Resim seç'}<input type="file" accept="image/*" multiple style="display:none" onchange="tnBulkPickFor('${escAttr(p.code)}', this)"></label>${upN ? ` <a href="#" style="font-size:11px;" onclick="event.preventDefault(); tnBulkClearImgs('${escAttr(p.code)}')">kaldır</a>` : ''}</span></label>`;
+    return `<label style="display:flex; gap:8px; align-items:center; padding:3px 0; cursor:pointer; font-size:12px;"><input type="checkbox" ${b.sel.has(p.code) ? 'checked' : ''} onchange="tnBulkToggleOne('${escAttr(p.code)}', this.checked)"> <span style="flex:1;">${escHtml(p.name || '')} <span class="muted" style="font-family:monospace;">${escHtml(p.code)}</span></span>${noImg ? '' : `<img src="${escAttr(imgs[0])}" style="width:28px; height:28px; object-fit:cover; border-radius:4px;" onerror="this.style.display='none'">`}<span class="muted" style="font-size:11px; white-space:nowrap;">${upN ? upN + ' resim' : ''}</span><span style="min-width:62px; text-align:right; font-weight:600; ${(Number(p.centralStock) || 0) > 0 ? '' : 'color:var(--danger);'}">stok: ${Number(p.centralStock) || 0}</span>${noImg ? '<span class="muted" style="color:var(--danger);">görsel yok</span>' : ''}${noPrice ? '<span class="muted" style="color:var(--danger);">fiyat yok</span>' : ''}<input class="tn-in" value="${escAttr(tnBulkNewCode(p))}" title="Platformda kullanılacak stok kodu / barkod" style="width:130px; margin:0; padding:2px 6px; font-size:11px; font-family:monospace;" onclick="event.preventDefault(); event.stopPropagation();" onchange="tnBulkSetCode('${escAttr(p.code)}', this.value)"><span onclick="event.preventDefault(); event.stopPropagation();" style="white-space:nowrap;"><label class="ghost small" style="display:inline-block; padding:2px 8px; cursor:pointer; border:1px solid var(--border); border-radius:6px; font-size:11px;">${upN ? 'Değiştir' : 'Resim seç'}<input type="file" accept="image/*" multiple style="display:none" onchange="tnBulkPickFor('${escAttr(p.code)}', this)"></label>${upN ? ` <a href="#" style="font-size:11px;" onclick="event.preventDefault(); tnBulkClearImgs('${escAttr(p.code)}')">kaldır</a>` : ''}</span></label>`;
   }).join('') + (list.length > 300 ? `<div class="muted" style="padding:6px 0;">… ilk 300 gösteriliyor (${list.length} uygun). "Listelenenlerin hepsini seç" tüm ${list.length} ürünü seçer; aramayla daraltabilirsin.</div>` : '') || '<div class="muted" style="padding:8px 0;">Uygun ürün yok.</div>';
   tnBulkCount(list.length);
   tnBulkUpdateBtn();
@@ -4190,7 +4241,8 @@ async function tnBulkRun(base, wants, coll, names) {
       if (!price) { skipN++; rows.push(`${p.code}: ATLANDI — fiyatı yok`); continue; }
       const commonBy = (pid) => {
         const pp = tnBulkPrice(p, pid === 'kt' ? 'koctas' : pid) || price;
-        return { ...base, barcode: p.code, productMainId: p.code, stockCode: p.code, title: (p.name || p.code).slice(0, 100), quantity: Number(p.centralStock) || 0, salePrice: pp, listPrice: pp, description: (document.getElementById('tnDescSame')?.checked || !(base.description && base.description.trim())) ? (p.name || p.code) : base.description, images: imgList };
+        const sc = tnBulkNewCode(p);
+        return { ...base, barcode: sc, productMainId: sc, stockCode: sc, title: (p.name || p.code).slice(0, 100), quantity: Number(p.centralStock) || 0, salePrice: pp, listPrice: pp, description: (document.getElementById('tnDescSame')?.checked || !(base.description && base.description.trim())) ? (p.name || p.code) : base.description, images: imgList };
       };
       let out;
       try { out = await tnSendAll(commonBy, coll, wants, true); } catch (e) { out = ['HATA — ' + e.message]; }
