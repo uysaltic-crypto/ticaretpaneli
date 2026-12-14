@@ -1737,6 +1737,23 @@ async function csFlushStockQueue() {
     results: { cs: ok ? { ok: true, message: skipped.length ? message : undefined } : { ok: false, message, failedSkus: items.map((i) => i.stockCode), kind: "stock" } },
   });
   persistPushLog();
+  // Kabul edilen toplu işlemin ürün bazlı sonucunu 40 sn sonra sorgula ve Senkron Günlüğü'ne yaz (gönderimi bekleyen kimse olmasa da hata görünsün).
+  if (ok && batchId) {
+    setTimeout(async () => {
+      try {
+        const br = await csBatchResult(batchId);
+        const summary = br.error ? `sonuç alınamadı: ${br.error}` : `durum ${br.status || "?"}${Object.keys(br.counts).length ? " — " + Object.entries(br.counts).map(([k, v]) => `${k}×${v}`).join(", ") : ""}${br.raw ? " — ham yanıt: " + br.raw : ""}`;
+        const bad = br.bad || [];
+        pushLog.push({
+          time: new Date().toISOString(), barcode: bad.map((x) => x.sku).join(", "),
+          name: `Çiçeksepeti işlem ${batchId}: ${summary}${bad.length ? " — REDDEDİLEN: " + bad.slice(0, 5).map((x) => `${x.sku} (${x.message})`).join("; ") : ""}`,
+          centralStock: null, trigger: "cs-toplu-sonuc",
+          results: { cs: bad.length ? { ok: false, message: bad.map((x) => x.message).join("; ").slice(0, 250), failedSkus: bad.map((x) => x.sku), kind: "stock" } : { ok: true } },
+        });
+        persistPushLog();
+      } catch (e) { /* sessiz */ }
+    }, 40000);
+  }
   return { ok, message, batchId, skipped: skipped.map((i) => i.stockCode) };
 }
 
