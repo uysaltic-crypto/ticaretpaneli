@@ -424,6 +424,16 @@
           <div class="muted" style="font-size:12px; margin-bottom:8px;">Toplu modda <b>başlık, barkod, stok, fiyat ve görsel her üründen</b> alınır (formdaki bu alanlar yok sayılır). <b>Kategori, marka, özellikler, desi, KDV, kargo, açıklama</b> aşağıdaki formdan hepsine aynı uygulanır — bu yüzden aynı türden ürünleri birlikte seç. Formda açıklama boşsa ürün adı açıklama olur. Görseli ya da fiyatı olmayan ürünler atlanır. <b>Görsel:</b> her satırdaki “Resim seç” ile ya da üstteki “Resimleri bilgisayardan yükle” ile (dosya adı = ürün kodu) bilgisayarından yükleyebilirsin; yüklemezsen panelde kayıtlı görsel kullanılır.</div>
           <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:8px;">
             <input id="tnBulkQ" class="tn-in" placeholder="Ürün adı/kod ara…" style="max-width:260px; margin:0;" oninput="tnBulkRender()">
+            <select id="tnBulkImgF" class="tn-in" style="width:auto; margin:0;" onchange="tnBulkRender()" title="Resme göre süz (gönderilebilir https görseli olan / olmayan)">
+              <option value="">Resim: hepsi</option>
+              <option value="has">Resmi olanlar</option>
+              <option value="none">Resmi olmayanlar</option>
+            </select>
+            <select id="tnBulkStockF" class="tn-in" style="width:auto; margin:0;" onchange="tnBulkRender()" title="Merkezi stoğa göre süz">
+              <option value="">Stok: hepsi</option>
+              <option value="has">Stoğu olanlar</option>
+              <option value="none">Stoğu olmayanlar (0)</option>
+            </select>
             <select id="tnBulkSort" class="tn-in" style="width:auto; margin:0;" onchange="tnBulkRender()" title="Listeyi sırala">
               <option value="">Sırala: panel sırası</option>
               <option value="az">Ürün adı A → Z</option>
@@ -3978,10 +3988,14 @@ function tnWantedIds() {
 function tnBulkCandidates() {
   const ids = tnWantedIds();
   const showAll = document.getElementById('tnBulkAll')?.checked;
+  const imgF = document.getElementById('tnBulkImgF')?.value || '';
+  const stockF = document.getElementById('tnBulkStockF')?.value || '';
   const q = (document.getElementById('tnBulkQ')?.value || '').trim().toLocaleLowerCase('tr');
   const list = state.products.filter(p => {
     if (p.mergedInto) return false;
     if (q && !((p.name || '') + ' ' + p.code).toLocaleLowerCase('tr').includes(q)) return false;
+    if (imgF && (tnBulkImgs(p).length > 0) !== (imgF === 'has')) return false;
+    if (stockF && ((Number(p.centralStock) || 0) > 0) !== (stockF === 'has')) return false;
     if (showAll) return true;
     // Seçili platformların HEPSİNDE kaydı olmayan (yani en az birinde eksik) ürünler.
     return ids.some(id => !(p.skus || {})[id] && !(p.productCodes || {})[id]);
