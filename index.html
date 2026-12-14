@@ -456,7 +456,7 @@
         <label>Barkod <input id="tnBarcode" class="tn-in"></label>
         <label>Model kodu (productMainId) <input id="tnMain" class="tn-in"></label>
         <label class="tn-ty">Stok kodu <input id="tnStockCode" class="tn-in"></label>
-        <label style="grid-column:1/-1;">Başlık (en çok 100 karakter) <input id="tnTitle" class="tn-in" maxlength="100"></label>
+        <label style="grid-column:1/-1;">Başlık (en çok 100 karakter) <input id="tnTitle" class="tn-in" maxlength="100" oninput="tnTitleToDesc()"></label>
         <label>Stok <input id="tnQty" type="number" min="0" class="tn-in"></label>
         <label>Satış fiyatı (TL) <input id="tnSale" type="number" step="0.01" min="0" class="tn-in"></label>
         <label class="tn-ty">Liste fiyatı (TL, boşsa satışla aynı) <input id="tnList" type="number" step="0.01" min="0" class="tn-in"></label>
@@ -468,8 +468,13 @@
         <label class="tn-ty">İade adresi <select id="tnRet"><option value="">Varsayılan</option></select></label>
       </div>
       <div id="tnMetaNote" class="muted" style="font-size:11px; margin:6px 0;"></div>
-      <label class="tn-lab">Açıklama <textarea id="tnDesc" class="tn-in" rows="5" style="width:100%;"></textarea></label>
-      <label class="tn-lab">Görsel adresleri (her satıra bir https adresi, en çok 8) <textarea id="tnImgs" class="tn-in" rows="3" style="width:100%;"></textarea></label>
+      <label class="tn-lab">Açıklama <textarea id="tnDesc" class="tn-in" rows="5" style="width:100%;" oninput="tnDescAuto = !this.value.trim() || this.value === document.getElementById('tnTitle').value"></textarea></label>
+      <label class="tn-lab">Görseller (bilgisayardan seç; ya da her satıra bir https adresi yaz, en çok 7)
+        <div style="display:flex; gap:8px; align-items:center; margin:4px 0; flex-wrap:wrap;">
+          <label class="ghost small" style="display:inline-block; padding:6px 12px; cursor:pointer; border:1px solid var(--border); border-radius:8px;">Bilgisayardan resim seç<input type="file" id="tnImgFile" accept="image/*" multiple style="display:none" onchange="tnPickImages(this)"></label>
+          <span id="tnImgInfo" class="muted" style="font-size:12px;"></span>
+        </div>
+        <textarea id="tnImgs" class="tn-in" rows="3" style="width:100%;" placeholder="Seçtiğin resimler buraya otomatik eklenir"></textarea></label>
       <div class="tn-ty">
       <div class="label muted" style="font-size:11px; margin-top:14px;"><b>TRENDYOL</b></div>
       <div class="tn-grid" style="margin-top:10px;">
@@ -4013,11 +4018,41 @@ function tnBulkCandidates() {
 function tnBulkImgs(p) {
   // Bilgisayardan yüklenenler varsa onlar; yoksa panelde kayıtlı görsel (https ise).
   const up = (tnBulkState().imgs[p.code] || []).filter(u => /^https:\/\//i.test(u));
-  if (up.length) return up.slice(0, 8);
+  if (up.length) return up.slice(0, TN_MAX_IMGS);
   const img = p.image ? (p.image.startsWith('/') ? location.origin + p.image : p.image) : '';
   return /^https:\/\//i.test(img) ? [img] : [];
 }
 function tnBulkImg(p) { return tnBulkImgs(p)[0] || ''; }
+// Tekli mod: açıklama alanı boşsa ya da henüz elle değiştirilmediyse başlığı standart açıklama olarak doldurur.
+const TN_MAX_IMGS = 7; // bir ürüne en çok 7 resim
+let tnDescAuto = true;
+function tnTitleToDesc() {
+  const d = document.getElementById('tnDesc'), t = document.getElementById('tnTitle');
+  if (!d || !t) return;
+  if (!d.value.trim()) tnDescAuto = true;
+  if (tnDescAuto) d.value = t.value;
+}
+async function tnPickImages(input) {
+  const list = [...input.files].filter(f => /^image\//.test(f.type)).sort((a, b) => a.name.localeCompare(b.name, 'tr', { numeric: true }));
+  const info = document.getElementById('tnImgInfo'), ta = document.getElementById('tnImgs');
+  if (!list.length) { toast('Lütfen resim dosyası seç.'); return; }
+  const cur = ta.value.split(/\s+/).filter(Boolean);
+  let n = 0;
+  for (let i = 0; i < list.length && cur.length < TN_MAX_IMGS; i++) {
+    info.textContent = `Yükleniyor ${i + 1}/${list.length}: ${list[i].name}`;
+    try {
+      const dataUrl = await imgShrink(list[i], 1600);
+      const r = await fetch('/api/new-product-image', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dataUrl }) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.ok) { toast(`${list[i].name}: ${d.error || 'yüklenemedi'}`); continue; }
+      cur.push(location.origin + d.path); n++;
+    } catch (e) { toast(`${list[i].name}: ${e.message}`); }
+  }
+  ta.value = cur.join('\n');
+  const skipped = list.length - n;
+  info.textContent = (n ? `${n} resim yüklendi (toplam ${cur.length}/${TN_MAX_IMGS})` : '') + (cur.length >= TN_MAX_IMGS && skipped > 0 ? ` — en fazla ${TN_MAX_IMGS} resim eklenebilir` : '');
+  input.value = '';
+}
 async function tnBulkUpload(code, files) {
   const list = [...files].filter(f => /^image\//.test(f.type)).sort((a, b) => a.name.localeCompare(b.name, 'tr', { numeric: true }));
   if (!list.length) { toast('Lütfen resim dosyası seç.'); return 0; }
@@ -4031,7 +4066,8 @@ async function tnBulkUpload(code, files) {
       const r = await fetch('/api/new-product-image', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dataUrl }) });
       const d = await r.json().catch(() => ({}));
       if (!r.ok || !d.ok) { toast(`${list[i].name}: ${d.error || 'yüklenemedi'}`); continue; }
-      (b.imgs[code] = b.imgs[code] || []).push(location.origin + d.path);
+      if ((b.imgs[code] = b.imgs[code] || []).length >= TN_MAX_IMGS) { toast(`En fazla ${TN_MAX_IMGS} resim eklenebilir.`); break; }
+      b.imgs[code].push(location.origin + d.path);
       n++;
     } catch (e) { toast(`${list[i].name}: ${e.message}`); }
   }

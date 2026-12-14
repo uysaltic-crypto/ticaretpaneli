@@ -5533,7 +5533,7 @@ app.post("/api/ty/new/create", requireAuth, tyNewGuard, async (req, res) => {
   if (![0, 1, 10, 20].includes(vatRate)) errs.push("KDV oranı 0, 1, 10 veya 20 olmalı.");
   const description = String(b.description || "").trim();
   if (!description || description.length > 30000) errs.push("Açıklama boş olamaz (en çok 30.000 karakter).");
-  const images = (Array.isArray(b.images) ? b.images : []).map((u) => String(u || "").trim()).filter(Boolean).slice(0, 8);
+  const images = (Array.isArray(b.images) ? b.images : []).map((u) => String(u || "").trim()).filter(Boolean).slice(0, 7);
   if (!images.length) errs.push("En az bir görsel gerekli.");
   if (images.some((u) => !/^https:\/\//i.test(u))) errs.push("Görsel adresleri https:// ile başlamalı.");
   const attributes = [];
@@ -5596,6 +5596,37 @@ app.get("/api/ty/new/batch", requireAuth, tyNewGuard, async (req, res) => {
 
 // TEŞHİS: tek bir ürüne stok gönderir ve platformun ham yanıtını + işlem sonucunu gösterir.
 // Tarayıcıdan (giriş yapmışken): /api/diag/push-test?platform=ty|n11|hb|cs&sku=BARKOD&qty=3
+// TEŞHİS: Çiçeksepeti "Varyant bulunamadı" için kod eşleşmesini gösterir.
+// Tarayıcıdan (giriş yapmışken): /api/diag/cs-code?code=45300671750  (birden çok kod için virgülle ayır)
+// Panelde bu ürünün kayıtlı kodlarını + Çiçeksepeti'nin o koda yakın döndürdüğü ürünlerin ham alanlarını verir.
+app.get("/api/diag/cs-code", requireAuth, async (req, res) => {
+  if (!csConfigured()) return res.status(400).json({ ok: false, error: "Çiçeksepeti API bilgisi eksik." });
+  const codes = String(req.query.code || "").split(",").map((x) => x.trim()).filter(Boolean).slice(0, 5);
+  if (!codes.length) return res.status(400).json({ ok: false, error: "?code=KOD ver." });
+  const prim = (o) => Object.fromEntries(Object.entries(o || {}).filter(([, v]) => v === null || ["string", "number", "boolean"].includes(typeof v)).map(([k, v]) => [k, typeof v === "string" ? v.slice(0, 80) : v]));
+  const out = [];
+  for (const code of codes) {
+    const entry = { code, panel: null, platformExact: [], platformSimilar: [], note: "" };
+    const p = products[code] || Object.values(products).find((x) => x && (x.skus?.cs === code || x.productCodes?.cs === code));
+    if (p) entry.panel = { code: p.code, name: p.name, skuCs: p.skus?.cs || null, productCodeCs: p.productCodes?.cs || null, priceCs: p.prices?.cs ?? null, stockCs: p.stocks?.cs ?? null, mergedInto: p.mergedInto || null };
+    else entry.note = "Panelde bu kodla ürün bulunamadı. ";
+    // 1) Çiçeksepeti'nin stok koduna göre filtrelemesini dene
+    for (const key of ["StockCode", "stockCode"]) {
+      try {
+        const r = await axios.get(`https://${csHost()}/api/v1/Products`, { headers: csHeaders(), params: { Page: 1, PageSize: 60, [key]: code }, timeout: 20000, validateStatus: () => true });
+        const list = r.data?.products || r.data?.Products || [];
+        entry.filterTry = entry.filterTry || [];
+        entry.filterTry.push({ param: key, http: r.status, count: list.length, totalCount: r.data?.totalCount ?? r.data?.TotalCount, msg: r.status >= 400 ? JSON.stringify(r.data).slice(0, 200) : undefined });
+        list.filter((it) => String(it.stockCode || it.StockCode || "").trim() === code).forEach((it) => entry.platformExact.push(prim(it)));
+        if (entry.platformExact.length) break;
+      } catch (e) { entry.filterTry = (entry.filterTry || []).concat([{ param: key, error: e.message }]); }
+      await sleep(5200);
+    }
+    out.push(entry);
+  }
+  res.json({ ok: true, note: "platformExact boşsa Çiçeksepeti bu stok koduyla ürün döndürmüyor (filtre desteklenmiyor olabilir; filterTry'a bak).", result: out });
+});
+
 app.get("/api/diag/push-test", requireAuth, async (req, res) => {
   const pid = req.query.platform, sku = String(req.query.sku || "").trim(), qty = Math.max(0, parseInt(req.query.qty, 10) || 0);
   const pl = PLATFORMS.find((p) => p.id === pid);
