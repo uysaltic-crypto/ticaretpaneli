@@ -1576,12 +1576,15 @@ function platformChipHtml(p, pl, rootCode) {
 
 // Arama + sıralamaya göre ekranda görünecek ana ürün listesi (DOM'a dokunmaz).
 function stockComputeView() {
-  const q = (document.getElementById('stockSearch').value || '').trim().toLocaleLowerCase('tr');
+  // Arama harf biçimine/aksana takılmasın: büyük-küçük harf, Türkçe karakterler (ç→c, ğ→g, ı→i, ö→o, ş→s, ü→u)
+  // ve birleşik/ayrık Unicode (ç = c + işaret) farkları yok sayılır; boşluk türleri de eşitlenir.
+  const fold = (s) => String(s || '').toLocaleLowerCase('tr').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/ı/g, 'i').replace(/[\s\u00a0\u200b]+/g, ' ');
+  const q = fold(document.getElementById('stockSearch').value).trim();
   let list = state.products.filter(p => !p.mergedInto);
   if (q) {
-    const terms = q.split(/\s+/).filter(Boolean);
+    const terms = q.split(' ').filter(Boolean);
     const matchesText = (p) => {
-      const haystack = [p.barcode, p.name, p.category].filter(Boolean).join(' ').toLocaleLowerCase('tr');
+      const haystack = fold([p.code, p.barcode, p.name, p.category].filter(Boolean).join(' '));
       return terms.every(t => haystack.includes(t));
     };
     // Aramada ana ürün kendisi eşleşmese bile, altına birleştirilmiş bir ürün
