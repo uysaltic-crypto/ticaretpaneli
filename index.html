@@ -215,6 +215,7 @@
         <button class="ghost" onclick="printUnprintedOrders()">Yazdırılmamışları yazdır</button>
         <button class="ghost" onclick="printAllOrders()">Tümünü yazdır</button>
         <label class="muted" style="display:flex; align-items:center; gap:5px; cursor:pointer;"><input type="checkbox" id="hidePrinted" checked onchange="rerenderOrders()"> Yazdırılanları gizle</label>
+        <label class="muted" style="display:flex; align-items:center; gap:5px; cursor:pointer;" title="İptal edilen siparişler varsayılan olarak listelenmez ve yazdırılmaz"><input type="checkbox" id="showCancelled" onchange="rerenderOrders()"> İptalleri göster</label>
         <button class="ghost small" onclick="markAllPrinted()" title="Listedeki tüm siparişleri yazdırıldı olarak işaretler">Hepsini yazdırıldı say</button>
         <span class="muted" id="orderSelInfo"></span>
       </div>
@@ -882,7 +883,7 @@ async function loadInvoices() {
 }
 function invVatRate() { const v = parseFloat(String(document.getElementById('invVat').value).replace(',', '.')); return v >= 0 && v <= 100 ? v : 20; }
 function invOrders() {
-  const all = ((window.__ordersData && window.__ordersData.orders) || []).concat((window.__ordersData && window.__ordersData.archivedOrders) || []);
+  const all = ((window.__ordersData && window.__ordersData.orders) || []).concat((window.__ordersData && window.__ordersData.archivedOrders) || []).filter(o => !isCancelledOrder(o));
   const f = document.getElementById('invFrom').value, t = document.getElementById('invTo').value;
   const from = f ? new Date(f + 'T00:00:00').getTime() : -Infinity, to = t ? new Date(t + 'T23:59:59').getTime() : Infinity;
   const q = (document.getElementById('invQ')?.value || '').trim().toLocaleLowerCase('tr');
@@ -1344,11 +1345,17 @@ function printOrders(orders) {
   setTimeout(doPrint, 800);
 }
 
+// İptal/red durumları (Trendyol "Cancelled", Hepsiburada "Cancelled/İptal", Koçtaş "CANCELLED" vb.)
+function isCancelledOrder(o) { return !!o && o.platform !== 'store' && /iptal|cancel|unsupplied|tedarik edilemedi/i.test(String(o.status || '')); }
 function renderOrders(data) {
   window.__ordersData = data;
   if (!printedLoaded) { printedLoaded = true; loadPrinted(); }
-  const liveOrders = data.orders || [];
-  const orders = liveOrders.concat(data.archivedOrders || []);
+  const showCancelled = !!document.getElementById('showCancelled')?.checked;
+  const liveAll = data.orders || [];
+  const liveOrders = showCancelled ? liveAll : liveAll.filter(o => !isCancelledOrder(o));
+  const orders = liveAll.concat(data.archivedOrders || []).filter(o => showCancelled || !isCancelledOrder(o));
+  // Gizlenen iptal siparişler seçili kalıp yanlışlıkla yazdırılmasın.
+  if (!showCancelled) liveAll.concat(data.archivedOrders || []).forEach(o => { if (isCancelledOrder(o)) selectedOrders.delete(orderKey(o)); });
   const activePlatforms = state.platforms.filter(p => p.configured);
   document.getElementById('orderStats').innerHTML =
     `<div class="stat"><div class="label">TOPLAM</div><div class="value">${liveOrders.length}</div></div>` +
@@ -1398,6 +1405,7 @@ function renderOrders(data) {
     const tr = document.createElement('tr');
     const pAt = printedMap[orderKey(o)];
     if (pAt) tr.style.opacity = '.6';
+    if (isCancelledOrder(o)) { tr.style.opacity = '.55'; tr.style.textDecoration = 'line-through'; }
     const okey = orderKey(o);
     tr.innerHTML = `
       <td><input type="checkbox" ${selectedOrders.has(okey) ? 'checked' : ''} onchange="toggleOrder('${escAttr(okey)}', this.checked)"></td>
@@ -1406,7 +1414,7 @@ function renderOrders(data) {
       <td>${o.customer}<div class="muted">${o.city || ''}</div>${o.platform === 'store' ? `<div class="muted">${o.phone || ''}</div><div class="muted" style="max-width:220px;">${o.address || ''}</div>` : ''}</td>
       <td>${o.productSummary}</td>
       <td class="amount">${o.amount ? o.amount.toLocaleString('tr-TR', {minimumFractionDigits:2}) + ' ₺' : '—'}</td>
-      <td>${o.platform === 'store' ? storeStatusSelect(o) : o.status}</td>
+      <td>${o.platform === 'store' ? storeStatusSelect(o) : (isCancelledOrder(o) ? `<span class="badge" style="color:var(--danger);">İPTAL</span> ` : '') + o.status}</td>
       <td class="muted">${fmtDate(o.date)}</td>
       <td><button class="ghost" onclick="printOrders([window.__orders[${idx}]])">${pAt ? 'Tekrar yazdır' : 'Yazdır'}</button>${o.platform === 'koctas' ? ` <button class="ghost small" title="Koçtaş'tan gelen ham sipariş verisini göster (kargo/takip alanlarını görmek için)" onclick="showRawKoctasOrder('${escAttr(o.orderNumber)}')">Ham veri</button>` : ''}</td>`;
     rows.appendChild(tr);
