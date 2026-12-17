@@ -2150,16 +2150,25 @@ function pzErr(e) {
   return `Pazarama: ${e.message}`;
 }
 
+let pzTokRaw = null; // son token yanıtının özeti (token değeri gizli) — /api/pz-debug için
 async function pzToken() {
   if (pzTok.token && Date.now() < pzTok.exp - 120000) return pzTok.token;
   const resp = await axios.post(PZ_AUTH, "grant_type=client_credentials&scope=merchantgatewayapi.fullaccess", {
     auth: { username: String(process.env.PAZARAMA_API_KEY).trim(), password: String(process.env.PAZARAMA_API_SECRET).trim() },
     headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
     timeout: 20000,
+    validateStatus: () => true,
   });
-  const token = resp.data?.access_token;
-  if (!token) throw new Error("Pazarama token alınamadı.");
-  pzTok = { token, exp: Date.now() + (Number(resp.data?.expires_in) || 3600) * 1000 };
+  const d = resp.data;
+  pzTokRaw = {
+    http: resp.status,
+    tip: typeof d,
+    govde: typeof d === "string" ? d.slice(0, 300) : JSON.stringify(d, (k, v) => (/token/i.test(k) && typeof v === "string" ? "***" : v))?.slice(0, 500),
+  };
+  const token = d?.access_token || d?.data?.access_token || d?.accessToken || d?.data?.accessToken;
+  if (!token) throw new Error(`Pazarama token alınamadı (HTTP ${resp.status}).`);
+  const ttl = Number(d?.expires_in || d?.data?.expires_in) || 3600;
+  pzTok = { token, exp: Date.now() + ttl * 1000 };
   return token;
 }
 
@@ -2402,7 +2411,7 @@ app.get("/api/pz-debug", requireAuth, async (req, res) => {
     }
     res.status(400).json({ ok: false, error: "what=token|orders|products" });
   } catch (e) {
-    res.status(502).json({ ok: false, error: pzErr(e), status: e.response?.status || null, ham: e.response?.data ?? null });
+    res.status(502).json({ ok: false, error: pzErr(e), status: e.response?.status || null, ham: e.response?.data ?? null, tokenYaniti: pzTokRaw, keyUzunluk: String(process.env.PAZARAMA_API_KEY || "").length, secretUzunluk: String(process.env.PAZARAMA_API_SECRET || "").length });
   }
 });
 
