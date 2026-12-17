@@ -2107,6 +2107,8 @@ async function pushListingToPlatform(platformId, sku, quantity, price) {
       const ok = stockRes.ok && priceRes.ok;
       return { ok, message: ok ? "Stok ve fiyat gönderildi" : [!stockRes.ok && `stok: ${stockRes.message}`, !priceRes.ok && `fiyat: ${priceRes.message}`].filter(Boolean).join(" | ") };
     }
+    case "pz":
+      return pushListingToPazarama(sku, quantity, price);
     case "koctas": {
       const stockRes = await pl.pushStock(sku, quantity);
       const priceRes = await pushPriceToKoctas(sku, price);
@@ -2117,6 +2119,292 @@ async function pushListingToPlatform(platformId, sku, quantity, price) {
       return pl.pushStock(sku, quantity);
   }
 }
+
+/* ==================================================================
+   PAZARAMA — İş Ortağım seller API
+   - Giriş: isortagim.pazarama.com > Hesabım > Hesap Bilgileri > Entegrasyon Bilgileri
+     (.env / Render ortam değişkenleri: PAZARAMA_API_KEY, PAZARAMA_API_SECRET)
+   - Token: POST https://isortagimgiris.pazarama.com/connect/token (Basic auth, client_credentials,
+     scope merchantgatewayapi.fullaccess), 1 saat geçerli, önbelleğe alınıp yenilenir.
+   - API: https://isortagimapi.pazarama.com
+   - Sipariş: /order/getOrdersForApi (tarih aralığı en fazla 1 ay, TR saati)
+   - Stok/fiyat: kuyruğa alınır; iki güncelleme arası en az 10 sn beklenmeli → toplu (batch) gönderilir.
+   - Uç noktalar kamuya açık kaynaklardan derlendi, bu hesapla CANLI denenmedi.
+     Sorun olursa /api/pz-debug?what=token|orders|products çıktısını paylaş.
+================================================================== */
+const PZ_API = "https://isortagimapi.pazarama.com";
+const PZ_AUTH = "https://isortagimgiris.pazarama.com/connect/token";
+const PZ_GAP_MS = 10500; // iki stok/fiyat güncellemesi arası
+const PZ_STATUS = { 3: "Sipariş alındı", 12: "Hazırlanıyor", 5: "Kargoda", 16: "Mağazada", 19: "Teslimat noktasında", 11: "Teslim edildi", 14: "Teslim edilemedi", 13: "Tedarik edilemedi", 6: "İptal edildi", 18: "İptal talebi", 7: "İade başladı", 8: "İade onaylandı", 9: "İade reddedildi", 10: "İade edildi" };
+let pzTok = { token: "", exp: 0 };
+
+function pzConfigured() {
+  return !!(process.env.PAZARAMA_API_KEY && process.env.PAZARAMA_API_SECRET);
+}
+
+function pzErr(e) {
+  const st = e.response?.status;
+  if (st === 401) return "Pazarama kimlik doğrulama hatası — API Key / Secret'i kontrol et.";
+  if (st === 403) return "Pazarama 403 verdi (Cloudflare bazı sunucu IP'lerini engelleyebilir) veya yetki yok.";
+  if (e.response?.data) return `Pazarama hata${st ? " " + st : ""}: ${typeof e.response.data === "string" ? e.response.data.slice(0, 200) : JSON.stringify(e.response.data).slice(0, 250)}`;
+  return `Pazarama: ${e.message}`;
+}
+
+async function pzToken() {
+  if (pzTok.token && Date.now() < pzTok.exp - 120000) return pzTok.token;
+  const resp = await axios.post(PZ_AUTH, "grant_type=client_credentials&scope=merchantgatewayapi.fullaccess", {
+    auth: { username: String(process.env.PAZARAMA_API_KEY).trim(), password: String(process.env.PAZARAMA_API_SECRET).trim() },
+    headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
+    timeout: 20000,
+  });
+  const token = resp.data?.access_token;
+  if (!token) throw new Error("Pazarama token alınamadı.");
+  pzTok = { token, exp: Date.now() + (Number(resp.data?.expires_in) || 3600) * 1000 };
+  return token;
+}
+
+async function pzCall(method, apiPath, { params, data } = {}) {
+  const run = async () => axios({
+    method, url: PZ_API + apiPath, params, data,
+    headers: { Authorization: `Bearer ${await pzToken()}`, Accept: "application/json", ...(data ? { "Content-Type": "application/json" } : {}) },
+    timeout: 30000,
+  });
+  let resp;
+  try { resp = await run(); }
+  catch (e) {
+    if (e.response?.status !== 401) throw e;
+    pzTok = { token: "", exp: 0 }; // token süresi dolmuş olabilir: bir kez yenile
+    resp = await run();
+  }
+  // Ret bazen HTTP 200 + success:false olarak gelir
+  if (resp.data && resp.data.success === false) throw new Error(`Pazarama: ${resp.data.message || resp.data.messageCode || "reddedildi"}`);
+  return resp.data;
+}
+
+// Bazı uçlar sürüme göre farklı yol/yöntem kullanıyor: 404/405 gelirse sıradaki seçenek denenir.
+async function pzCallAny(tries) {
+  let last;
+  for (const t of tries) {
+    try { return { data: await pzCall(t.method, t.path, t), used: `${t.method.toUpperCase()} ${t.path}` }; }
+    catch (e) { last = e; const s = e.response?.status; if (s !== 404 && s !== 405) throw e; }
+  }
+  throw last;
+}
+
+const pzMoney = (v) => {
+  if (v == null) return 0;
+  if (typeof v === "object") return Number(v.value ?? String(v.valueString ?? "").replace(/\./g, "").replace(",", ".")) || 0;
+  return Number(v) || 0;
+};
+const pzTrTime = (ms) => new Date(ms + 3 * 3600000).toISOString().slice(0, 16); // YYYY-MM-DDTHH:mm (TR saati)
+function pzParseDate(s) {
+  if (!s) return null;
+  if (typeof s === "number") return s;
+  let t = String(s).trim().replace(" ", "T");
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(t)) t += ":00";
+  if (!/(Z|[+-]\d{2}:?\d{2})$/.test(t)) t += "+03:00"; // Pazarama TR saatini ofsetsiz veriyor
+  const ms = Date.parse(t);
+  return Number.isFinite(ms) ? ms : null;
+}
+const pzArr = (d) => {
+  const x = d?.data;
+  if (Array.isArray(x)) return x;
+  for (const k of ["items", "orders", "products", "list", "content"]) if (Array.isArray(x?.[k])) return x[k];
+  return [];
+};
+
+function normalizePzOrder(o) {
+  const items = o.orderItems || o.items || [];
+  const lines = items.map((it) => {
+    const pr = it.product || {};
+    return {
+      barcode: String(pr.code || pr.barcode || pr.stockCode || it.productCode || it.code || it.barcode || "").trim(),
+      quantity: Number(it.quantity || 1),
+      name: pr.name || pr.displayName || it.productName || it.name || "",
+    };
+  });
+  const codes = items.map((it) => Number(it.orderItemStatus ?? it.status)).filter((n) => Number.isFinite(n));
+  const allCancelled = codes.length && codes.every((c) => [6, 18].includes(c));
+  const live = codes.filter((c) => ![6, 18].includes(c));
+  const stCode = allCancelled ? codes[0] : live.length ? Math.min(...live) : null;
+  const addr = o.shipmentAddress || o.shippingAddress || o.customerAddress || {};
+  const orderId = String(o.orderId || o.id || o.orderNumber || "");
+  return {
+    platform: "pz",
+    orderNumber: String(o.orderNumber || orderId || "—"),
+    packageId: orderId,
+    customer: o.customerName || addr.nameSurname || addr.fullName || [addr.name, addr.surname].filter(Boolean).join(" ") || "Müşteri",
+    city: addr.city || addr.cityName || addr.cityDescription || "",
+    productSummary: lines.map((l) => `${l.name || l.barcode || "Ürün"} x${l.quantity}`).join(", ") || "—",
+    amount: pzMoney(o.orderAmount ?? o.totalAmount) || items.reduce((s, it) => s + pzMoney(it.totalPrice ?? it.salePrice) * (it.totalPrice ? 1 : Number(it.quantity || 1)), 0),
+    status: stCode != null ? (PZ_STATUS[stCode] || `Durum ${stCode}`) : "—",
+    date: pzParseDate(o.orderDate || o.createdDate),
+    lines,
+    ...pickCargo(items[0] || o),
+  };
+}
+
+// [a, b) aralığı (ms) — Pazarama en fazla 1 ay, bitiş hariç
+async function pzOrdersWindow(a, b) {
+  const out = [];
+  let prevFirst = null;
+  for (let page = 1; page <= 30; page++) {
+    const body = { pageSize: 100, pageNumber: page, startDate: pzTrTime(a), endDate: pzTrTime(b) };
+    const { data } = await pzCallAny([
+      { method: "post", path: "/order/getOrdersForApi", data: body },
+      { method: "get", path: "/order/getOrdersForApi", params: body },
+    ]);
+    const arr = pzArr(data);
+    const first = arr[0] ? String(arr[0].orderId || arr[0].orderNumber) : null;
+    if (page > 1 && first && first === prevFirst) break; // sayfalama yok sayıldıysa sonsuz döngüye girme
+    prevFirst = first;
+    out.push(...arr.map(normalizePzOrder));
+    if (arr.length < 100) break;
+    await sleepMs(300);
+  }
+  return out;
+}
+
+async function fetchPazaramaOrders() {
+  if (!pzConfigured()) return { platform: "pz", error: "Pazarama API bilgileri eksik (PAZARAMA_API_KEY / PAZARAMA_API_SECRET).", orders: [] };
+  try {
+    const to = Date.now(), from = to - 7 * 86400000;
+    return { platform: "pz", error: null, orders: await pzOrdersWindow(from, to + 3600000) };
+  } catch (e) {
+    return { platform: "pz", error: pzErr(e), orders: [] };
+  }
+}
+
+const pzImg = (it) => {
+  const im = (it.images || it.imageUrls || [])[0];
+  return typeof im === "string" ? im : im?.imageUrl || im?.imageurl || im?.url || undefined;
+};
+
+async function fetchStockPazarama() {
+  if (!pzConfigured()) return { platform: "pz", error: "Pazarama API bilgileri eksik.", rows: [] };
+  const rows = [];
+  try {
+    let prevFirst = null;
+    for (let page = 1; page <= 100; page++) {
+      const data = await pzCall("get", "/product/products", { params: { Approved: true, Page: page, Size: 100 } });
+      const arr = pzArr(data);
+      const first = arr[0] ? String(arr[0].code) : null;
+      if (page > 1 && first && first === prevFirst) break;
+      prevFirst = first;
+      arr.forEach((it) => {
+        const barcode = String(it.code || it.barcode || "").trim();
+        if (!barcode) return;
+        rows.push({
+          barcode,
+          stock: Number(it.stockCount ?? it.stock ?? 0),
+          name: it.displayName || it.name || "",
+          price: pzMoney(it.salePrice ?? it.listPrice) || undefined,
+          image: pzImg(it),
+          productCode: it.groupCode ? String(it.groupCode) : undefined,
+        });
+      });
+      if (arr.length < 100) break;
+      await sleepMs(300);
+    }
+    return { platform: "pz", error: null, rows };
+  } catch (e) {
+    return { platform: "pz", error: pzErr(e), rows: [] };
+  }
+}
+
+/* Stok / fiyat gönderimi: Pazarama iki güncelleme arası 10 sn istiyor. Aynı anda gelen istekler
+   birleştirilip (batch) tek çağrıyla gönderilir; çağıran, toplu gönderim bitince sonucu alır. */
+const pzQ = { last: 0, chain: Promise.resolve(), pend: { stock: null, price: null } };
+
+function pzEnqueue(kind, item) {
+  return new Promise((resolve) => {
+    let b = pzQ.pend[kind];
+    if (!b) {
+      b = pzQ.pend[kind] = { items: new Map(), waiters: [] };
+      setTimeout(() => pzFlush(kind), 2000);
+    }
+    b.items.set(item.code, item);
+    b.waiters.push(resolve);
+  });
+}
+
+function pzFlush(kind) {
+  const b = pzQ.pend[kind];
+  pzQ.pend[kind] = null;
+  if (!b) return;
+  pzQ.chain = pzQ.chain.then(async () => {
+    const all = [...b.items.values()];
+    let result = { ok: true, message: "Pazarama kuyruğuna alındı" };
+    for (let i = 0; i < all.length; i += 3000) {
+      const wait = pzQ.last + PZ_GAP_MS - Date.now();
+      if (wait > 0) await sleepMs(wait);
+      try {
+        const chunk = all.slice(i, i + 3000);
+        const body = kind === "stock"
+          ? { items: chunk.map((x) => ({ code: x.code, stockCount: x.stock })) }
+          : { items: chunk.map((x) => ({ code: x.code, listPrice: x.price, salePrice: x.price })) };
+        const base = kind === "stock" ? "/product/updateStock" : "/product/updatePrice";
+        const { data } = await pzCallAny([
+          { method: "post", path: base + "-v2", data: body },
+          { method: "post", path: base, data: body },
+        ]);
+        const id = data?.data?.id || (typeof data?.data === "string" ? data.data : null);
+        if (id) result.taskId = id;
+      } catch (e) {
+        result = { ok: false, message: pzErr(e) };
+        pzQ.last = Date.now();
+        break;
+      }
+      pzQ.last = Date.now();
+    }
+    b.waiters.forEach((w) => w(result));
+  });
+}
+
+async function pushStockToPazarama(barcode, quantity) {
+  if (!pzConfigured()) return { ok: false, message: "Pazarama API bilgisi eksik." };
+  return pzEnqueue("stock", { code: String(barcode).trim(), stock: Math.max(0, Math.floor(Number(quantity) || 0)) });
+}
+
+async function pushPriceToPazarama(barcode, price) {
+  if (!pzConfigured()) return { ok: false, message: "Pazarama API bilgisi eksik." };
+  return pzEnqueue("price", { code: String(barcode).trim(), price: Math.round(Number(price) * 100) / 100 });
+}
+
+async function pushListingToPazarama(barcode, quantity, price) {
+  const [s, p] = await Promise.all([pushStockToPazarama(barcode, quantity), pushPriceToPazarama(barcode, price)]);
+  const ok = s.ok && p.ok;
+  return { ok, message: ok ? "Stok ve fiyat gönderildi (Pazarama kuyruğuna alındı)" : [!s.ok && `stok: ${s.message}`, !p.ok && `fiyat: ${p.message}`].filter(Boolean).join(" | ") };
+}
+
+// Bağlantı testi: /api/pz-debug?what=token | orders | products
+app.get("/api/pz-debug", requireAuth, async (req, res) => {
+  if (!pzConfigured()) return res.status(400).json({ ok: false, error: "PAZARAMA_API_KEY / PAZARAMA_API_SECRET eksik." });
+  const what = String(req.query.what || "token");
+  try {
+    if (what === "token") {
+      const t = await pzToken();
+      return res.json({ ok: true, tokenAlindi: true, uzunluk: t.length });
+    }
+    if (what === "orders") {
+      const to = Date.now(), from = to - 3 * 86400000;
+      const body = { pageSize: 5, pageNumber: 1, startDate: pzTrTime(from), endDate: pzTrTime(to + 3600000) };
+      const { data, used } = await pzCallAny([
+        { method: "post", path: "/order/getOrdersForApi", data: body },
+        { method: "get", path: "/order/getOrdersForApi", params: body },
+      ]);
+      const arr = pzArr(data);
+      return res.json({ ok: true, kullanilanUc: used, adet: arr.length, ham: arr.slice(0, 2), normalize: arr.slice(0, 2).map(normalizePzOrder) });
+    }
+    if (what === "products") {
+      const data = await pzCall("get", "/product/products", { params: { Approved: true, Page: 1, Size: 3 } });
+      return res.json({ ok: true, ham: pzArr(data).slice(0, 2), yanitAnahtarlari: Object.keys(data || {}) });
+    }
+    res.status(400).json({ ok: false, error: "what=token|orders|products" });
+  } catch (e) {
+    res.status(502).json({ ok: false, error: pzErr(e), status: e.response?.status || null, ham: e.response?.data ?? null });
+  }
+});
 
 /* ==================================================================
    PLATFORM KAYDI — yeni bir pazaryeri eklemek için buraya bir satır
@@ -2131,6 +2419,8 @@ const PLATFORMS = [
   // Mirakl'ın resmi API dokümanına göre yazıldı (OR11/OF21/STO01) ama bu hesapla
   // henüz canlı denenmedi — ilk kullanımda uç nokta/alan adlarını birlikte doğrularız.
   { id: "koctas", name: "Koçtaş", color: "#F58220", configured: koctasConfigured, fetchOrders: fetchKoctasOrders, pushStock: pushStockToKoctas, fetchStock: fetchStockKoctas, stockPullVerified: false, verified: false, panelUrl: `https://${koctasHost()}/` },
+  // Pazarama (İş Ortağım API) — kamuya açık dokümanlardan yazıldı, canlı doğrulama için /api/pz-debug kullan.
+  { id: "pz", name: "Pazarama", color: "#2D6CDF", configured: pzConfigured, fetchOrders: fetchPazaramaOrders, pushStock: pushStockToPazarama, fetchStock: fetchStockPazarama, stockPullVerified: false, verified: false, panelUrl: "https://isortagim.pazarama.com/" },
 ];
 
 /* ==================================================================
@@ -2880,6 +3170,9 @@ async function fetchOrdersRange(pid, from, to) {
         if (arr.length < 100) break;
       }
     });
+  } else if (pid === "pz") {
+    if (!pzConfigured()) throw new Error("Pazarama API bilgisi eksik.");
+    for (const [a, b] of windows(7 * DAY)) await tryWin("Pazarama", async () => { out.push(...(await pzOrdersWindow(a, b + 60000))); });
   } else if (pid === "koctas") {
     if (!koctasConfigured()) throw new Error("Koçtaş API bilgisi eksik.");
     const url = `https://${koctasHost()}/api/orders`;
@@ -3395,7 +3688,7 @@ function bfInvoiceModel(order, vatRate, uuid) {
   const name = clean(order.customer, 100) || "Müşteri";
   const city = clean(order.city, 50) || "Merkez", town = clean(order.district, 50) || city;
   const addr = clean(order.address, 300) || `${town} / ${city}`;
-  const platName = ({ hb: "Hepsiburada", ty: "Trendyol", n11: "N11", cs: "Çiçeksepeti", koctas: "Koçtaş", store: "Mağaza" })[order.platform] || order.platform;
+  const platName = ({ hb: "Hepsiburada", ty: "Trendyol", n11: "N11", cs: "Çiçeksepeti", koctas: "Koçtaş", pz: "Pazarama", store: "Mağaza" })[order.platform] || order.platform;
   const prodLabel = (() => {
     const fromLines = (order.lines || []).map((l) => { const n = clean(l.name, 200); return n ? (Number(l.quantity) > 1 ? `${n} x${Number(l.quantity)}` : n) : ""; }).filter(Boolean).join(", ");
     const ps = clean(order.productSummary, 250);
@@ -3726,7 +4019,7 @@ function buildEArchiveXml({ id, uuid, order, vatRate, sup, now, variant = 0 }) {
     const ps = String(order.productSummary || "").replace(/\s+/g, " ").trim();
     return (fromLines || (ps && ps !== "—" ? ps : "")).slice(0, 250);
   })();
-  const platName = ({ hb: "Hepsiburada", ty: "Trendyol", n11: "N11", cs: "Çiçeksepeti", koctas: "Koçtaş", store: "Mağaza" })[order.platform] || order.platform;
+  const platName = ({ hb: "Hepsiburada", ty: "Trendyol", n11: "N11", cs: "Çiçeksepeti", koctas: "Koçtaş", pz: "Pazarama", store: "Mağaza" })[order.platform] || order.platform;
   return `<?xml version="1.0" encoding="UTF-8"?>
 <Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2" xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2" xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2" xmlns:ext="urn:oasis:names:specification:ubl:schema:xsd:CommonExtensionComponents-2" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
 <ext:UBLExtensions><ext:UBLExtension><ext:ExtensionContent/></ext:UBLExtension></ext:UBLExtensions>
