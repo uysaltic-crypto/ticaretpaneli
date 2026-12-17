@@ -3488,7 +3488,7 @@ function reconRender(zero) {
   const zline = zero && (zero.running || zero.finishedAt)
       ? `<span class="muted">${escHtml(zero.label || 'Sıfırlama')}: ${zero.done}/${zero.total}${zero.running ? (zero.phase === 'verifying' ? ' gönderildi, platformda doğrulanıyor (≈1 dk)…' : ' sürüyor…') : ' bitti'}${zero.still ? (zero.still.length ? ' — <b style="color:var(--danger)">' + zero.still.length + ' ürün platformda HÂLÂ farklı</b> (ör. ' + escHtml(zero.still.slice(0, 3).map(f => f.sku + ': panel ' + f.panel + ' / platform ' + f.platform).join('; ')) + ')' : ' — <b style="color:var(--ok)">hepsi doğrulandı ✓</b>') : ''}${zero.notes && zero.notes.length ? ' — ' + escHtml(zero.notes.join(' | ')) : ''}${zero.verifyError ? ' — doğrulanamadı: ' + escHtml(zero.verifyError) : ''}${zero.failed && zero.failed.length ? ' — ' + zero.failed.length + ' hata: ' + escHtml(zero.failed.slice(0, 3).map(f => f.sku + ' (' + f.message + ')').join('; ')) : ''}</span>` : '';
   const busy = !!(zero && zero.running);
-  const selBar = `<button class="ghost small" onclick="reconSelAll(true)">Görünenlerin hepsini seç</button> <button class="ghost small" onclick="reconSelAll(false)">Seçimi temizle</button>`;
+  const selBar = `<button class="ghost small" onclick="reconSelAll(true)">Görünenlerin hepsini seç</button> <button class="ghost small" onclick="reconSelNext(100)" title="Henüz seçilmemiş ilk 100 satırı seçer; tekrar basınca sıradaki 100 eklenir">Sonraki 100'ü seç</button> <button class="ghost small" onclick="reconSelAll(false)">Seçimi temizle</button>`;
   if (reconCur.tab === 'stockDiff') {
     actions = `<div class="toolbar" style="gap:8px; margin:8px 0; align-items:center; flex-wrap:wrap;">${selBar}
       <button class="small" ${n && !busy ? '' : 'disabled'} onclick="reconFix('stock')" title="Seçili ürünlerin panel stoğunu platforma gönderir">Panel stoğunu platforma gönder (${n})</button>${zline}</div>`;
@@ -3504,6 +3504,7 @@ function reconRender(zero) {
   } else if (isOP) {
     actions = `<div class="toolbar" style="gap:8px; margin:8px 0; align-items:center; flex-wrap:wrap;">
       <button class="ghost small" onclick="reconSelAll(true)">Görünenlerin hepsini seç</button>
+      <button class="ghost small" onclick="reconSelNext(100)" title="Henüz seçilmemiş ilk 100 satırı seçer; tekrar basınca sıradaki 100 eklenir">Sonraki 100'ü seç</button>
       <button class="ghost small" onclick="reconSelAll(false)">Seçimi temizle</button>
       <button class="small" ${n ? '' : 'disabled'} onclick="reconImport()">Seçilenleri panele ekle (${n})</button>
       <button class="small" ${R.onlyPlatform.total ? '' : 'disabled'} onclick="reconImport(true)">Hepsini panele ekle (${R.onlyPlatform.total})</button>
@@ -3529,6 +3530,16 @@ function reconSelAll(on) {
   L.filter(x => !q || (x.name + ' ' + x.sku).toLocaleLowerCase('tr').includes(q)).forEach(x => on ? reconCur.sel.add(x.sku) : reconCur.sel.delete(x.sku));
   if (!on && !q) reconCur.sel.clear();
   reconCur._focusQ = false; reconRender(reconCur._zero);
+}
+
+// Listede (arama filtresine göre) henüz seçilmemiş ilk `count` satırı seçer; her basışta sıradaki yüzlük eklenir.
+function reconSelNext(count) {
+  const L = reconCur.report[reconCur.tab].items;
+  const q = reconCur.q.trim().toLocaleLowerCase('tr');
+  const rows = L.filter(x => !q || (x.name + ' ' + x.sku).toLocaleLowerCase('tr').includes(q)).filter(x => !reconCur.sel.has(x.sku));
+  rows.slice(0, count).forEach(x => reconCur.sel.add(x.sku));
+  reconCur._focusQ = false; reconRender(reconCur._zero);
+  toast(rows.length ? `${Math.min(count, rows.length)} ürün daha seçildi (toplam ${reconCur.sel.size}).` : 'Seçilecek başka ürün kalmadı.');
 }
 
 function reconToNewProduct() {
