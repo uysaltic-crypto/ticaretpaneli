@@ -447,6 +447,7 @@
             </select>
             <label style="display:flex; gap:5px; align-items:center; font-size:12px;"><input type="checkbox" id="tnBulkAll" onchange="tnBulkRender()"> Platformda kayıtlı görünenleri de listele</label>
             <button class="ghost small" onclick="tnBulkSelectAll(true)">Listelenenlerin hepsini seç</button>
+            <select id="tnBulkBlock" class="tn-in" style="width:auto; margin:0;" onchange="tnBulkSelectBlock(this.value)" title="Listeden 100 ürünlük bir grup seçer; önceki seçim temizlenir"></select>
             <button class="ghost small" onclick="tnBulkSelectAll(false)">Seçimi temizle</button>
             <label class="ghost small" style="display:inline-block; padding:4px 10px; cursor:pointer; border:1px solid var(--border); border-radius:6px;" title="Dosya adı ürün kodu olsun: 4530001234.jpg, aynı ürüne birden çok resim için 4530001234_1.jpg, 4530001234_2.jpg. Birden çok dosyayı birlikte seçebilirsin.">Resimleri bilgisayardan yükle (dosya adına göre)<input type="file" accept="image/*" multiple style="display:none" onchange="tnBulkMatchFiles(this)"></label>
             <span class="muted" id="tnBulkCount" style="font-size:12px;"></span>
@@ -4228,6 +4229,7 @@ function tnBulkRender() {
     const upN = (tnBulkState().imgs[p.code] || []).length;
     return `<label style="display:flex; gap:8px; align-items:center; padding:3px 0; cursor:pointer; font-size:12px;"><input type="checkbox" ${b.sel.has(p.code) ? 'checked' : ''} onchange="tnBulkToggleOne('${escAttr(p.code)}', this.checked)"> <span style="flex:1;">${escHtml(p.name || '')} <span class="muted" style="font-family:monospace;">${escHtml(p.code)}</span></span>${noImg ? '' : `<img src="${escAttr(imgs[0])}" style="width:28px; height:28px; object-fit:cover; border-radius:4px;" onerror="this.style.display='none'">`}<span class="muted" style="font-size:11px; white-space:nowrap;">${upN ? upN + ' resim' : ''}</span><span style="min-width:62px; text-align:right; font-weight:600; ${(Number(p.centralStock) || 0) > 0 ? '' : 'color:var(--danger);'}">stok: ${Number(p.centralStock) || 0}</span>${noImg ? '<span class="muted" style="color:var(--danger);">görsel yok</span>' : ''}${noPrice ? '<span class="muted" style="color:var(--danger);">fiyat yok</span>' : ''}<input class="tn-in" value="${escAttr(tnBulkNewCode(p))}" title="Platformda kullanılacak stok kodu / barkod" style="width:130px; margin:0; padding:2px 6px; font-size:11px; font-family:monospace;" onclick="event.preventDefault(); event.stopPropagation();" onchange="tnBulkSetCode('${escAttr(p.code)}', this.value)"><span onclick="event.preventDefault(); event.stopPropagation();" style="white-space:nowrap;"><label class="ghost small" style="display:inline-block; padding:2px 8px; cursor:pointer; border:1px solid var(--border); border-radius:6px; font-size:11px;">${upN ? 'Değiştir' : 'Resim seç'}<input type="file" accept="image/*" multiple style="display:none" onchange="tnBulkPickFor('${escAttr(p.code)}', this)"></label>${upN ? ` <a href="#" style="font-size:11px;" onclick="event.preventDefault(); tnBulkClearImgs('${escAttr(p.code)}')">kaldır</a>` : ''}</span></label>`;
   }).join('') + (list.length > 300 ? `<div class="muted" style="padding:6px 0;">… ilk 300 gösteriliyor (${list.length} uygun). "Listelenenlerin hepsini seç" tüm ${list.length} ürünü seçer; aramayla daraltabilirsin.</div>` : '') || '<div class="muted" style="padding:8px 0;">Uygun ürün yok.</div>';
+  tnBulkBlocks(list);
   tnBulkCount(list.length);
   tnBulkUpdateBtn();
 }
@@ -4235,11 +4237,32 @@ function tnBulkCount(total) {
   const el = document.getElementById('tnBulkCount');
   if (el) el.textContent = `${total != null ? total + ' uygun · ' : ''}${tnBulkState().sel.size} seçili`;
 }
-function tnBulkToggleOne(code, on) { const b = tnBulkState(); on ? b.sel.add(code) : b.sel.delete(code); tnBulkCount(); tnBulkUpdateBtn(); }
+function tnBulkToggleOne(code, on) { const b = tnBulkState(); on ? b.sel.add(code) : b.sel.delete(code); const bs = document.getElementById('tnBulkBlock'); if (bs) bs.value = ''; tnBulkCount(); tnBulkUpdateBtn(); }
 function tnBulkSelectAll(on) {
   const b = tnBulkState();
   if (!on) b.sel.clear(); else tnBulkCandidates().forEach(p => b.sel.add(p.code));
   tnBulkRender();
+}
+// 100'lük gruplar: seçilen grup önceki seçimin yerine geçer (ekrandaki sıra ve filtreye göre).
+function tnBulkBlocks(list) {
+  const el = document.getElementById('tnBulkBlock');
+  if (!el) return;
+  const sel = tnBulkState().sel;
+  let html = '<option value="">100\'er seç…</option>';
+  for (let i = 0; i < list.length; i += 100) {
+    const part = list.slice(i, i + 100);
+    const active = sel.size === part.length && part.every(p => sel.has(p.code));
+    html += `<option value="${i}" ${active ? 'selected' : ''}>${i + 1} – ${i + part.length} arası</option>`;
+  }
+  el.innerHTML = html;
+}
+function tnBulkSelectBlock(v) {
+  if (v === '') return;
+  const b = tnBulkState(), from = Number(v);
+  b.sel = new Set(tnBulkCandidates().slice(from, from + 100).map(p => p.code));
+  tnBulkRender();
+  const box = document.getElementById('tnBulkList'), row = box.children[from];
+  if (row) box.scrollTop += row.getBoundingClientRect().top - box.getBoundingClientRect().top;
 }
 async function tnBulkRun(base, wants, coll, names) {
   const b = tnBulkState();
