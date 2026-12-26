@@ -1694,7 +1694,7 @@ function buildStockCard(p, activePlatforms) {
     const thumbInner = p.image
       ? `<img class="pcard-thumb" src="${escAttr(p.image)}" alt="" draggable="false">`
       : `<div class="pcard-thumb" style="display:flex;align-items:center;justify-content:center;font-size:18px;">📦</div>`;
-    const thumb = `<span class="pcard-thumb-btn" title="Resmi değiştir" onmousedown="event.stopPropagation()" onclick="openImageModal('${p.code}')">${thumbInner}</span>`;
+    const thumb = `<span class="pcard-thumb-btn" title="Resmi büyüt / değiştir" onmousedown="event.stopPropagation()" onclick="imgThumbClick('${p.code}')">${thumbInner}</span>`;
 
     const familyMembers = [p, ...getChildren(p.code)];
     const familyHasAnyListing = familyMembers.some(m => Object.keys(m.skus || {}).length || Object.keys(m.productCodes || {}).length);
@@ -3140,6 +3140,44 @@ async function bpUndo() {
 
 /* ---------------- Ürün resmi değiştirme ---------------- */
 let imgModalCode = null;
+let imgSlot = 1; // yükleme yapılacak kutu (1 = ana resim)
+const imgList = p => [p.image || null, p.extraImages?.[0] || null, p.extraImages?.[1] || null];
+function imgThumbClick(code) {
+  const p = state.products.find(x => x.code === code);
+  if (p && imgList(p).some(Boolean)) imgZoom(code, imgList(p).findIndex(Boolean));
+  else openImageModal(code);
+}
+function imgZoom(code, index) {
+  const p = state.products.find(x => x.code === code);
+  if (!p) return;
+  const list = imgList(p).filter(Boolean);
+  let i = Math.max(0, list.indexOf(imgList(p)[index]));
+  const box = document.createElement('div');
+  box.style.cssText = 'position:fixed; inset:0; z-index:10000; background:rgba(0,0,0,.9); display:flex; flex-direction:column; align-items:center; justify-content:center; gap:14px;';
+  box.innerHTML = `<img style="max-width:92vw; max-height:80vh; min-width:min(600px,80vw); object-fit:contain;" alt="">
+    <div style="display:flex; gap:10px; align-items:center; color:#fff;">
+      <button class="small" data-a="prev">‹</button><span></span><button class="small" data-a="next">›</button>
+      <button class="small" data-a="edit">Resimleri düzenle</button><button class="small" data-a="close">Kapat</button></div>`;
+  const show = d => { i = (i + d + list.length) % list.length; box.querySelector('img').src = list[i]; box.querySelector('span').textContent = `${i + 1} / ${list.length}`; };
+  const close = () => { box.remove(); document.removeEventListener('keydown', key, true); };
+  const key = e => {
+    if (e.key === 'Escape') { e.stopPropagation(); close(); }
+    if (e.key === 'ArrowLeft') show(-1);
+    if (e.key === 'ArrowRight') show(1);
+  };
+  box.addEventListener('click', e => {
+    const a = e.target.dataset.a;
+    if (a === 'prev') show(-1);
+    else if (a === 'next') show(1);
+    else if (a === 'close' || e.target === box) close();
+    else if (a === 'edit') { close(); openImageModal(code); }
+  });
+  document.addEventListener('keydown', key, true);
+  document.body.appendChild(box);
+  show(0);
+}
+function imgChoose(slot) { imgSlot = slot; document.getElementById('imgmFile').click(); }
+function imgRemove(slot) { imgSlot = slot; imgSend({ reset: true }); }
 function closeImageModal() {
   document.getElementById('imgModal')?.remove();
   document.removeEventListener('keydown', imgModalKey);
@@ -3151,6 +3189,13 @@ function openImageModal(code) {
   const p = state.products.find(x => x.code === code);
   if (!p) return;
   imgModalCode = code;
+  const list = imgList(p);
+  imgSlot = list.indexOf(null) + 1 || 1;
+  const slots = list.map((src, i) => `<div style="flex:1; min-width:0; text-align:center;">
+    <div style="height:100px; border:1px dashed var(--border); border-radius:8px; display:flex; align-items:center; justify-content:center; overflow:hidden; cursor:pointer;" onclick="${src ? `imgZoom(imgModalCode, ${i})` : `imgChoose(${i + 1})`}">
+      ${src ? `<img src="${escAttr(src)}" alt="" style="max-width:100%; max-height:100%;">` : '<span style="font-size:28px;">+</span>'}</div>
+    <button class="ghost small" style="margin-top:4px;" onclick="imgChoose(${i + 1})">${src ? 'Değiştir' : 'Yükle'}</button>
+    ${i && src ? `<button class="ghost small" style="margin-top:4px;" onclick="imgRemove(${i + 1})">Sil</button>` : ''}</div>`).join('');
   const wrap = document.createElement('div');
   wrap.className = 'cmodal-back'; wrap.id = 'imgModal';
   wrap.addEventListener('mousedown', e => { if (e.target === wrap) closeImageModal(); });
@@ -3158,9 +3203,9 @@ function openImageModal(code) {
     <div class="cmodal" role="dialog" aria-modal="true" style="max-width:380px;">
       <div class="cmodal-head"><span>Ürün resmi</span><button class="cmodal-x" onclick="closeImageModal()" title="Kapat">×</button></div>
       <div class="cmodal-body">
-        ${p.image ? `<img class="imgm-preview" id="imgmPreview" src="${escAttr(p.image)}" alt="">` : `<div class="imgm-preview" id="imgmPreview" style="display:flex;align-items:center;justify-content:center;font-size:40px;">📦</div>`}
+        <div style="display:flex; gap:8px; margin-bottom:10px;">${slots}</div>
         <div class="imgm-drop" id="imgmDrop" onclick="document.getElementById('imgmFile').click()">Resim seç ya da buraya sürükle<br><span style="font-size:11px;">png, jpg, webp — otomatik küçültülür</span></div>
-        <input type="file" id="imgmFile" accept="image/*" style="display:none" onchange="imgPickFile(this.files[0])">
+        <input type="file" id="imgmFile" accept="image/*" style="display:none" onchange="imgPickFile(this.files[0]); this.value=''">
         <div style="display:flex; gap:8px;">
           <input type="text" id="imgmUrl" placeholder="veya resim adresi (https://...)" style="flex:1; min-width:0;" spellcheck="false" onkeydown="if(event.key==='Enter')imgApplyUrl()">
           <button class="small" onclick="imgApplyUrl()">Uygula</button>
@@ -3168,7 +3213,7 @@ function openImageModal(code) {
         <div class="muted" style="margin-top:10px; font-size:11px;">Bu işlem yalnızca paneldeki resmi değiştirir; pazaryerlerindeki ürün görsellerine dokunmaz.</div>
       </div>
       <div class="cmodal-foot">
-        ${p.imageCustom ? `<button class="ghost small" style="margin-right:auto;" onclick="imgReset()">Platform resmine dön</button>` : ''}
+        ${p.imageCustom ? `<button class="ghost small" style="margin-right:auto;" onclick="imgSlot = 1; imgReset()">Platform resmine dön</button>` : ''}
         <button class="ghost small" onclick="closeImageModal()">Kapat</button>
       </div>
     </div>`;
@@ -3205,18 +3250,18 @@ async function imgSend(body) {
   if (!code) return;
   let r, d;
   try {
-    r = await fetch('/api/products/' + encodeURIComponent(code) + '/image', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    r = await fetch('/api/products/' + encodeURIComponent(code) + '/image', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, slot: imgSlot }) });
     d = await r.json();
   } catch (e) { toast('İstek başarısız: ' + e.message); return; }
   if (!r.ok || !d.ok) { toast(d.error || 'Resim kaydedilemedi.'); return; }
-  closeImageModal();
   applyProductUpdates([d.product]);
-  toast(body.reset ? 'Platform resmine dönüldü.' : 'Resim güncellendi.');
+  openImageModal(code);
+  toast(body.reset ? (imgSlot === 1 ? 'Platform resmine dönüldü.' : 'Resim silindi.') : 'Resim güncellendi.');
 }
 async function imgPickFile(file) {
   if (!file) return;
   if (!/^image\//.test(file.type)) { toast('Lütfen bir resim dosyası seçin.'); return; }
-  try { await imgSend({ dataUrl: await imgShrink(file) }); } catch (e) { toast(e.message); }
+  try { await imgSend({ dataUrl: await imgShrink(file, 1200) }); } catch (e) { toast(e.message); }
 }
 function imgApplyUrl() {
   const url = (document.getElementById('imgmUrl')?.value || '').trim();

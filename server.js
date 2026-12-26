@@ -4467,7 +4467,30 @@ app.post("/api/new-product-image", requireAuth, (req, res) => {
 app.post("/api/products/:code/image", requireAuth, (req, res) => {
   const p = products[req.params.code];
   if (!p) return res.status(404).json({ ok: false, error: "Ürün bulunamadı." });
-  const { dataUrl, url, reset } = req.body || {};
+  const { dataUrl, url, reset, slot } = req.body || {};
+
+  // slot 2 ve 3: ek resimler (ana resim p.image'da kalır).
+  if (slot === 2 || slot === 3) {
+    const extra = [p.extraImages?.[0] || null, p.extraImages?.[1] || null];
+    let next = null;
+    if (!reset) {
+      const m = /^data:image\/(png|jpe?g|webp|gif);base64,([A-Za-z0-9+/=]+)$/i.exec(String(dataUrl || ""));
+      const u = String(url || "").trim();
+      if (m) {
+        const buf = Buffer.from(m[2], "base64");
+        if (!buf.length || buf.length > 3 * 1024 * 1024) return res.status(400).json({ ok: false, error: "Resim en fazla 3 MB olabilir." });
+        const name = crypto.randomBytes(10).toString("hex") + "." + m[1].toLowerCase().replace("jpeg", "jpg");
+        try { fs.writeFileSync(path.join(IMG_DIR, name), buf); } catch (e) { return res.status(500).json({ ok: false, error: "Resim kaydedilemedi: " + e.message }); }
+        next = "/product-images/" + name;
+      } else if (/^https?:\/\/\S+$/i.test(u) && u.length <= 1000) next = u;
+      else return res.status(400).json({ ok: false, error: "Geçerli bir resim gönderin." });
+    }
+    removeCustomImageFile({ image: extra[slot - 2] });
+    extra[slot - 2] = next;
+    p.extraImages = extra;
+    persistProducts();
+    return res.json({ ok: true, product: serializeProduct(req.params.code) });
+  }
 
   if (reset) {
     removeCustomImageFile(p);
@@ -4513,6 +4536,7 @@ function serializeProduct(code) {
     centralStock: p.centralStock,
     image: p.image || null,
     imageCustom: !!p.imageCustom,
+    extraImages: p.extraImages || [],
     pricing: p.pricing || { minPrice: null, maxPrice: null, myPrice: null, autoReprice: false, undercut: 0.01 },
     competitors: p.competitors || [],
     mergedInto: p.mergedInto || null,
@@ -4776,7 +4800,7 @@ app.post("/api/products/bulk-delete", requireAuth, (req, res) => {
     if (!toDelete.has(c) && p.mergedInto && toDelete.has(p.mergedInto)) p.mergedInto = null;
   });
   for (const c of toDelete) {
-    removeCustomImageFile(products[c]);
+    removeCustomImageFile(products[c]); (products[c]?.extraImages || []).forEach((image) => removeCustomImageFile({ image }));
     delete products[c];
   }
   persistProducts();
@@ -4790,7 +4814,7 @@ app.delete("/api/products/:code", requireAuth, (req, res) => {
   Object.values(products).forEach((p) => {
     if (p.mergedInto === code) p.mergedInto = null;
   });
-  removeCustomImageFile(products[code]);
+  removeCustomImageFile(products[code]); (products[code]?.extraImages || []).forEach((image) => removeCustomImageFile({ image }));
   delete products[code];
   persistProducts();
   res.json({ ok: true });
