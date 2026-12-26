@@ -2626,8 +2626,11 @@ async function fetchHepsiburadaMessages() {
   } catch (err) {
     const st = err.response?.status;
     const detail = err.response?.data ? ` — ${JSON.stringify(err.response.data).slice(0, 250)}` : "";
-    const msg =
-      st === 401 || st === 403
+    // HTML yanıt = istek API'ye ulaşmadan güvenlik sayfasına takılmış demektir.
+    const blocked = typeof err.response?.data === "string" && /<html|<!doctype/i.test(err.response.data);
+    const msg = blocked
+      ? `Hepsiburada soruları: istek güvenlik duvarında engellendi (HTTP ${st}). Sunucu IP'si veya entegratör yetkisi kontrol edilmeli.`
+      : st === 401 || st === 403
         ? `Hepsiburada soruları: kimlik doğrulama/yetki hatası (${st})${detail}`
         : st === 404
         ? `Hepsiburada soruları: adres bulunamadı (404)${detail}`
