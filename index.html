@@ -472,6 +472,7 @@
         <label class="tn-pp">Satış fiyatı (TL) <input id="tnSale" type="number" step="0.01" min="0" class="tn-in"></label>
         <label class="tn-ty tn-pp">Liste fiyatı (TL, boşsa satışla aynı) <input id="tnList" type="number" step="0.01" min="0" class="tn-in"></label>
         <label>Desi <input id="tnDesi" type="number" step="0.01" min="0" class="tn-in"></label>
+        <label class="tn-ty">Menşei (ülke kodu) <input id="tnOrigin" class="tn-in" list="tnOrigins" value="TR" maxlength="2" style="text-transform:uppercase;"><datalist id="tnOrigins"><option value="TR">Türkiye</option><option value="CN">Çin</option><option value="DE">Almanya</option><option value="IT">İtalya</option><option value="TW">Tayvan</option><option value="KR">Güney Kore</option><option value="IN">Hindistan</option></datalist></label>
         <label>KDV % <select id="tnVat"><option>20</option><option>10</option><option>1</option><option>0</option></select></label>
         <label class="tn-ty">Sevkiyat süresi <select id="tnDur"><option value="">Varsayılan</option><option value="0">Bugün kargoda</option><option value="1">En geç yarın kargoda</option></select></label>
         <label class="tn-ty" id="tnCargoBox">Kargo firması ID <input id="tnCargo" type="number" class="tn-in"></label>
@@ -3782,6 +3783,8 @@ function tnCollect() {
     deliveryDuration: v('tnDur'), cargoCompanyId: v('tnCargo'), shipmentAddressId: v('tnShip'), returningAddressId: v('tnRet'),
     description: v('tnDesc'), images: v('tnImgs').split(/\r?\n/).map(s => s.trim()).filter(Boolean),
     categoryId: tn.cat && tn.cat.id, brandId: tn.brand && tn.brand.id, attributes,
+    origin: v('tnOrigin').trim().toUpperCase() || 'TR',
+    categoryPath: tn.cat && tn.cat.path, brandName: tn.brand && tn.brand.name,
   };
 }
 
@@ -4097,6 +4100,7 @@ async function tnSubmit() {
     document.getElementById('tnSendInfo').innerHTML = out.map(escHtml).join('<br>');
     toast('Gönderim tamamlandı');
     setTimeout(tnLoadBatches, 1500);
+    await loadProducts();
   } catch (e) { tnMsg('Bağlantı hatası'); } finally { btn.disabled = false; }
 }
 
@@ -4348,6 +4352,7 @@ async function tnBulkRun(base, wants, coll, names) {
   info.innerHTML = `<b>${okN}</b> ürün gönderildi · <b>${failN}</b> hatalı · <b>${skipN}</b> atlandı` + (rows.length ? '<div style="margin-top:6px; font-size:11px; max-height:200px; overflow:auto;">' + rows.slice(0, 80).map(escHtml).join('<br>') + (rows.length > 80 ? '<br>…' : '') + '</div>' : '');
   toast(`Toplu gönderim bitti: ${okN} başarılı, ${failN} hatalı, ${skipN} atlandı`);
   setTimeout(tnLoadBatches, 1500);
+  await loadProducts();
 }
 
 async function tnLoadBatches() {
@@ -4360,6 +4365,7 @@ async function tnLoadBatches() {
     ...((k.ok && k.items) || []).map(x => ({ ...x, pf: 'kt', id: x.importId })),
   ].sort((x, y) => (y.time || '').localeCompare(x.time || ''));
   const box = document.getElementById('tnBatches');
+  tn.batches = all;
   if (!all.length) { box.innerHTML = ''; return; }
   box.innerHTML = '<div class="label muted" style="font-size:10px; margin-bottom:6px;">SON GÖNDERİMLER</div>' + all.map(x => `<div class="stat" style="margin-bottom:6px;">
     <span class="badge ${x.pf === 'ty' ? 'ok' : 'unverified'}">${{ ty: 'Trendyol', hb: 'Hepsiburada', cs: 'Çiçeksepeti', n11: 'N11', kt: 'Koçtaş' }[x.pf]}</span> <b>${escHtml(x.title)}</b> <span class="muted">${escHtml(x.barcode)} · ${new Date(x.time).toLocaleString('tr-TR')}</span>
@@ -4371,7 +4377,41 @@ async function tnCheckBatch(pf, id, btn) {
   out.textContent = 'Kontrol ediliyor…';
   const d = await tnGet(({ ty: '/api/ty/new/batch?id=', hb: '/api/hb/new/status?id=', cs: '/api/cs/new/batch?id=', n11: '/api/n11/new/task?id=', kt: '/api/kt/new/status?id=' }[pf]) + encodeURIComponent(id));
   if (!d.ok) { out.textContent = d.error || 'Hata'; return; }
-  out.innerHTML = (d.status ? `Durum: <b>${escHtml(d.status)}</b>` : '') + (d.items || []).map(i => `<div>${escHtml(i.barcode)}: ${escHtml(i.status)}${i.reasons && i.reasons.length ? ' — <span style="color:var(--danger)">' + escHtml(i.reasons.map(x => typeof x === 'string' ? x : (x.message || JSON.stringify(x))).join('; ')) + '</span>' : ''}</div>`).join('') || ('<div>Henüz sonuç yok.' + (d.raw ? ' <span class="muted">' + escHtml(d.raw) + '</span>' : '') + '</div>');
+  const failed = pf === 'ty' && (d.items || []).some(i => i.status === 'FAILED');
+  const fixBtn = failed ? `<button class="small" style="margin-top:6px;" onclick="tnFixBatch('${escAttr(id)}')">Düzelt ve tekrar gönder</button>` : '';
+  out.innerHTML = (d.status ? `Durum: <b>${escHtml(d.status)}</b>` : '') + ((d.items || []).map(i => `<div>${escHtml(i.barcode)}: ${escHtml(i.status)}${i.reasons && i.reasons.length ? ' — <span style="color:var(--danger)">' + escHtml(i.reasons.map(x => typeof x === 'string' ? x : (x.message || JSON.stringify(x))).join('; ')) + '</span>' : ''}</div>`).join('') || ('<div>Henüz sonuç yok.' + (d.raw ? ' <span class="muted">' + escHtml(d.raw) + '</span>' : '') + '</div>')) + fixBtn;
+}
+
+// Hatalı Trendyol gönderimini forma geri yükler; kullanıcı düzeltip "gönder"e basar.
+async function tnFixBatch(id) {
+  const x = (tn.batches || []).find(b => b.pf === 'ty' && b.id === id);
+  if (!x) return;
+  if (tn.bulk && tn.bulk.on) tnBulkToggle();
+  ['ty', 'hb', 'n11', 'cs', 'kt'].forEach(k => { document.getElementById('tnP_' + k).checked = k === 'ty'; });
+  tnPlat();
+  const f = x.form;
+  const set = (el, v) => { if (v !== undefined && v !== null) document.getElementById(el).value = v; };
+  if (!f) {
+    // Eski kayıtta form saklanmamış: paneldeki üründen doldurulabilen alanlar gelir.
+    if (state.products.some(p => p.code === x.barcode)) tnPickProduct(x.barcode);
+    else { set('tnBarcode', x.barcode); set('tnMain', x.barcode); set('tnStockCode', x.barcode); set('tnTitle', x.title); tnTitleToDesc(); }
+    tnMsg('Bu eski gönderimin formu saklanmamış. Kategori, marka, desi ve özellikleri yeniden seçip gönder.');
+  } else {
+    const map = { tnBarcode: 'barcode', tnMain: 'productMainId', tnStockCode: 'stockCode', tnTitle: 'title', tnQty: 'quantity', tnSale: 'salePrice', tnList: 'listPrice', tnDesi: 'dimensionalWeight', tnVat: 'vatRate', tnDur: 'deliveryDuration', tnShip: 'shipmentAddressId', tnRet: 'returningAddressId', tnDesc: 'description', tnOrigin: 'origin' };
+    Object.entries(map).forEach(([el, k]) => set(el, f[k]));
+    set('tnImgs', (f.images || []).join('\n'));
+    tn.brand = { id: f.brandId, name: f.brandName || '' };
+    document.getElementById('tnBrandSel').innerHTML = `Seçili: <b>${escHtml(tn.brand.name)}</b> <span class="muted">(${escHtml(tn.brand.id)})</span>`;
+    window._tnCats = [{ id: f.categoryId, path: f.categoryPath || '' }];
+    await tnPickCat(0);
+    (f.attributes || []).forEach(a => {
+      const s = document.querySelector(`[data-attr="${a.attributeId}"]`), c = document.querySelector(`[data-attrc="${a.attributeId}"]`);
+      if (a.attributeValueId && s) s.value = a.attributeValueId;
+      else if (a.customAttributeValue && c) c.value = a.customAttributeValue;
+    });
+    tnMsg('Form dolduruldu. Hatalı alanı düzeltip "Trendyol\'a gönder" düğmesine bas.');
+  }
+  document.getElementById('tnMsg').scrollIntoView({ behavior: 'smooth', block: 'center' });
 }
 
 checkAuth();

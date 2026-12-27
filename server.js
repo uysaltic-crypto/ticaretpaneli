@@ -5849,7 +5849,23 @@ app.get("/api/ty/new/meta", requireAuth, tyNewGuard, async (req, res) => {
   res.json(out);
 });
 
-const tyNewBatches = []; // son gönderimler [{ batchRequestId, barcode, title, time }]
+const tyNewBatches = loadJSON("ty-new-batches.json", []); // son gönderimler [{ batchRequestId, barcode, title, time, form }]
+
+// "Ürün Aç" ile gönderilen ürünü panelin ürün listesine de ekler (yoksa Stok sekmesinde görünmez).
+// Zaten kayıtlı bir ürünün adı/stoğu/fiyatı değiştirilmez. Platform SKU'su bilerek yazılmaz: ürün platformda
+// henüz onaylanmadığı için toplu modda "eksik" listesinde kalmalı.
+function registerNewProduct({ code, title, quantity, price, platformId, image }) {
+  if (!code) return;
+  const low = code.toLowerCase();
+  const known = products[code]
+    || Object.keys(products).some((c) => c.toLowerCase() === low || Object.values(products[c].skus || {}).some((s) => String(s).toLowerCase() === low));
+  if (known) return;
+  const p = ensureProduct(code, title);
+  if (quantity >= 0) p.centralStock = quantity; // doğrudan atanır: platformlara stok itilmez
+  if (price > 0) p.prices[platformId] = price;
+  if (image) p.image = image;
+  persistProducts();
+}
 
 app.post("/api/ty/new/create", requireAuth, tyNewGuard, async (req, res) => {
   const b = req.body || {};
@@ -5885,9 +5901,12 @@ app.post("/api/ty/new/create", requireAuth, tyNewGuard, async (req, res) => {
     if (a.attributeValueId) attributes.push({ attributeId, attributeValueId: parseInt(a.attributeValueId, 10) });
     else if (String(a.customAttributeValue || "").trim()) attributes.push({ attributeId, customAttributeValue: String(a.customAttributeValue).trim().slice(0, 50) });
   });
+  const origin = String(b.origin || "TR").trim().toUpperCase();
+  if (!/^[A-Z]{2}$/.test(origin)) errs.push("Menşei 2 harfli ülke kodu olmalı (örn. TR, CN).");
   if (errs.length) return res.status(400).json({ ok: false, error: errs.join(" ") });
 
   const item = {
+    origin, // Trendyol 16.12.2026'dan beri zorunlu tutuyor
     barcode, title, productMainId, brandId, categoryId, quantity,
     stockCode: String(b.stockCode || barcode).trim().slice(0, 100),
     dimensionalWeight, description, listPrice, salePrice, vatRate,
@@ -5906,8 +5925,11 @@ app.post("/api/ty/new/create", requireAuth, tyNewGuard, async (req, res) => {
     // Eski /products (v1) uç noktası Trendyol tarafından kapatılıyor (UPGRADE_REQUIRED); Ürün V2 kullanılır.
     const r = await tyApi("post", "/integration/product/sellers/{sellerId}/v2/products", { data: { items: [item] } });
     const batchRequestId = r.data?.batchRequestId || null;
-    tyNewBatches.unshift({ batchRequestId, barcode, title, time: new Date().toISOString() });
-    tyNewBatches.length = Math.min(tyNewBatches.length, 30);
+    // "Düzelt ve tekrar gönder" için formun gönderilen hali de saklanır.
+    tyNewBatches.unshift({ batchRequestId, barcode, title, time: new Date().toISOString(), form: { ...b, origin } });
+    tyNewBatches.length = Math.min(tyNewBatches.length, 200);
+    saveJSON("ty-new-batches.json", tyNewBatches);
+    registerNewProduct({ code: barcode, title, quantity, price: salePrice, platformId: "ty", image: images[0] });
     pushLog.push({ time: new Date().toISOString(), barcode, name: `Trendyol'a yeni ürün gönderildi: ${title}`, centralStock: quantity, trigger: "yeni ürün", results: { ty: { ok: true, message: "batch " + batchRequestId } } });
     persistPushLog();
     res.json({ ok: true, batchRequestId });
@@ -6214,6 +6236,7 @@ app.post("/api/hb/new/create", requireAuth, hbNewGuard, async (req, res) => {
     if (r.data?.success === false || !trackingId) return res.status(502).json({ ok: false, error: "Hepsiburada: " + JSON.stringify(r.data).slice(0, 400) });
     hbNewBatches.unshift({ trackingId, barcode: merchantSku, title, time: new Date().toISOString() });
     hbNewBatches.length = Math.min(hbNewBatches.length, 30);
+    registerNewProduct({ code: merchantSku, title, quantity: Number(attributes.stock), price, platformId: "hb", image: images[0] });
     pushLog.push({ time: new Date().toISOString(), barcode: merchantSku, name: `Hepsiburada'ya yeni ürün gönderildi: ${title}`, centralStock: Number(attributes.stock), trigger: "yeni ürün", results: { hb: { ok: true, message: "tracking " + trackingId } } });
     persistPushLog();
     res.json({ ok: true, trackingId });
@@ -6359,6 +6382,7 @@ app.post("/api/cs/new/create", requireAuth, csNewGuard, async (req, res) => {
     if (!batchId) return res.status(502).json({ ok: false, error: "Çiçeksepeti: batchId dönmedi: " + JSON.stringify(r.data).slice(0, 300) });
     csNewBatches.unshift({ batchId, barcode: stockCode, title: productName, time: new Date().toISOString() });
     csNewBatches.length = Math.min(csNewBatches.length, 30);
+    registerNewProduct({ code: stockCode, title: productName, quantity: qty, price, platformId: "cs", image: images[0] });
     pushLog.push({ time: new Date().toISOString(), barcode: stockCode, name: `Çiçeksepeti'ne yeni ürün gönderildi: ${productName}`, centralStock: qty, trigger: "yeni ürün", results: { cs: { ok: true, message: "batch " + batchId } } });
     persistPushLog();
     res.json({ ok: true, batchId });
@@ -6503,6 +6527,7 @@ app.post("/api/n11/new/create", requireAuth, n11NewGuard, async (req, res) => {
     if (!taskId) return res.status(502).json({ ok: false, error: "N11 görev no dönmedi: " + JSON.stringify(r.data).slice(0, 300) });
     n11NewBatches.unshift({ taskId, barcode: stockCode, title, time: new Date().toISOString() });
     n11NewBatches.length = Math.min(n11NewBatches.length, 30);
+    registerNewProduct({ code: stockCode, title, quantity: sku.quantity, price: salePrice, platformId: "n11", image: images[0] });
     pushLog.push({ time: new Date().toISOString(), barcode: stockCode, name: `N11'e yeni ürün gönderildi: ${title}`, centralStock: sku.quantity, trigger: "yeni ürün", results: { n11: { ok: true, message: "görev " + taskId } } });
     persistPushLog();
     res.json({ ok: true, taskId });
@@ -6668,6 +6693,7 @@ app.post("/api/kt/new/create", requireAuth, ktGuard, async (req, res) => {
     if (!importId) return res.status(502).json({ ok: false, error: "Koçtaş import no dönmedi: " + JSON.stringify(r.data).slice(0, 300) });
     ktNewBatches.unshift({ importId, barcode: String(b.sku || ""), title: label, time: new Date().toISOString() });
     ktNewBatches.length = Math.min(ktNewBatches.length, 30);
+    registerNewProduct({ code: String(b.sku || "").trim(), title: label, platformId: "koctas" });
     pushLog.push({ time: new Date().toISOString(), barcode: String(b.sku || ""), name: `Koçtaş'a yeni ürün gönderildi: ${label}`, centralStock: null, trigger: "yeni ürün", results: { koctas: { ok: true, message: "import " + importId } } });
     persistPushLog();
     res.json({ ok: true, importId, csvPreview: csv.slice(0, 600) });
