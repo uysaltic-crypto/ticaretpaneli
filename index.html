@@ -98,10 +98,12 @@
   .cmodal-foot { display:flex; justify-content:flex-end; gap:8px; padding:12px 18px 16px; }
   .cbtn-cancel { background:#F0662F; color:#fff; }
   .cbtn-save { background:#2F80C0; color:#fff; }
-  .pcard-platforms { display:flex; flex-wrap:wrap; gap:8px; }
+  .pcard-platforms { display:grid; grid-template-columns:repeat(auto-fill,minmax(205px,1fr)); grid-auto-rows:40px; gap:8px; }
   .pchip { border:1px solid var(--border); border-radius:8px; padding:8px 10px; min-width:150px; }
   /* Kompakt kutu: logo · durum · fiyat · ⋮ (diğer bilgiler ⋮ menüsünde) */
-  .pchip.compact { position:relative; min-width:0; padding:6px 10px; display:flex; align-items:center; gap:8px; }
+  .pchip.compact { position:relative; min-width:0; height:40px; padding:0 8px; display:flex; align-items:center; gap:6px; white-space:nowrap; }
+  .pchip.compact > .pchip-more { margin-left:auto; }
+  .pchip-pop { white-space:normal; }
   .pchip.compact.off { opacity:.4; }
   .plogo { width:22px; height:22px; border-radius:5px; flex:none; display:inline-block; }
   .pchip-state { font-size:11px; font-weight:700; }
@@ -1693,7 +1695,7 @@ function stockResetRender() { stockLimit = STOCK_PAGE; renderStock(true); }
 function buildStockCard(p, activePlatforms) {
     const c = Number(p.centralStock) || 0;
     const thumbInner = p.image
-      ? `<img class="pcard-thumb" src="${escAttr(p.image)}" alt="" draggable="false">`
+      ? `<img class="pcard-thumb" src="${escAttr(p.image)}" alt="" draggable="false" onerror="this.outerHTML='<div class=&quot;pcard-thumb&quot; style=&quot;display:flex;align-items:center;justify-content:center;font-size:18px;&quot;>📦</div>'">`
       : `<div class="pcard-thumb" style="display:flex;align-items:center;justify-content:center;font-size:18px;">📦</div>`;
     const thumb = `<span class="pcard-thumb-btn" title="Resmi büyüt / değiştir" onmousedown="event.stopPropagation()" onclick="imgThumbClick('${p.code}')">${thumbInner}</span>`;
 
@@ -1739,7 +1741,7 @@ function buildStockCard(p, activePlatforms) {
         <div class="pcard-central" onmousedown="event.stopPropagation()">
           <div class="pcard-field">
             <div class="muted lbl">MAĞAZA FİYATI</div>
-            <input class="stockcell" style="width:80px; text-align:right;" type="number" step="0.01" value="${p.storePrice ?? ''}" placeholder="otomatik" title="Boş bırakırsan en düşük platform fiyatı kullanılır" onchange="updateStoreField('${p.code}', { storePrice: this.value })">
+            <input class="stockcell" style="width:100px; text-align:right;" type="number" step="0.01" value="${p.storePrice ?? ''}" placeholder="otomatik" title="Boş bırakırsan en düşük platform fiyatı kullanılır" onchange="updateStoreField('${p.code}', { storePrice: this.value })">
             <label class="muted" style="display:block; font-size:10px; cursor:pointer;"><input type="checkbox" ${p.storeHidden ? '' : 'checked'} onchange="updateStoreField('${p.code}', { storeHidden: !this.checked })"> Mağazada göster</label>
           </div>
           <div class="pcard-field">
