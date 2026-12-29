@@ -373,6 +373,7 @@
       <div class="toolbar" style="justify-content:space-between;">
         <p class="muted" style="margin:0; max-width:760px;">Eşleştirme otomatik: ürün çekme/içe aktarma sonrası ve her yenilemede, aynı SKU/barkodu ya da aynı adı taşıyan ve farklı platformlardan gelen kayıtlar tek Ana Ürün altında birleştirilir. Aşağıda, bir platformda henüz karşılığı bulunamayanlar listelenir; istersen elle SKU girebilirsin.</p>
         <button class="small" id="autoMatchBtn" onclick="runAutoMatch()">Şimdi Otomatik Eşleştir</button>
+        <label style="display:flex; align-items:center; gap:6px; cursor:pointer; font-size:12px;"><input type="checkbox" id="amOn" onchange="amToggle(this.checked)"> Aynı isimli ürünleri otomatik birleştir</label>
       </div>
       <div class="toolbar" style="gap:12px; align-items:center; margin-top:8px;">
         <label style="display:flex; align-items:center; gap:6px; cursor:pointer;"><input type="checkbox" id="matchPushAuto" onchange="setMatchPushAuto(this.checked)"> Eşleştirme/birleştirme sonrası stok ve fiyatı platformlara otomatik gönder</label>
@@ -2077,7 +2078,7 @@ async function unmergeProduct(code) {
   const data = await resp.json();
   if (!data.ok) { toast(data.error || 'Ayrılamadı.'); return; }
   toast('Ürün ayrıldı.');
-  await loadProducts(true);
+  amBlock([code]); await loadProducts(true);
 }
 
 // Bir üründeki platform kaydını ayrı yeni bir ürün yapar.
@@ -2090,7 +2091,7 @@ async function splitListing(code, platformId) {
   const data = await resp.json();
   if (!data.ok) { toast(data.error || 'Ayrılamadı.'); return; }
   toast('Kayıt ayrı ürün olarak ayrıldı.');
-  await loadProducts(true);
+  amBlock([code]); await loadProducts(true);
 }
 
 // Tek üründeki tüm platform kayıtlarını (ilki hariç) ayrı ürünlere böler.
@@ -2108,7 +2109,7 @@ async function splitAllListings(code) {
     if (!data.ok) { toast(data.error || 'Ayrılamadı.'); break; }
   }
   toast('Platform kayıtları ayrıldı.');
-  await loadProducts(true);
+  amBlock([code]); await loadProducts(true);
 }
 
 // Bir kartın altındaki tüm ürünleri birbirinden ayırır.
@@ -2119,7 +2120,7 @@ async function unmergeFamily(code) {
   const data = await resp.json();
   if (!data.ok) { toast(data.error || 'Ayrılamadı.'); return; }
   toast(`${data.count} ürün ayrıldı.`);
-  await loadProducts(true);
+  amBlock([code]); await loadProducts(true);
 }
 
 /* ---------------- Manuel platform kaydı ekleme ---------------- */
@@ -2230,7 +2231,7 @@ async function unmergeAllProducts() {
     const data = await resp.json();
     if (!resp.ok || !data.ok) { toast(data.error || 'Ayrılamadı.'); return; }
     toast(`${data.count} ürün ayrıldı (${data.families} ana üründen).`);
-    await loadProducts(true);
+    amBlock(state.products.filter(p => p.mergedInto).map(p => p.mergedInto)); await loadProducts(true);
   } catch (e) {
     toast('Ayırma hatası: ' + e.message);
   } finally {
@@ -4417,6 +4418,66 @@ async function tnFixBatch(id) {
 }
 
 checkAuth();
+
+/* ---------------- Aynı isimli ürünleri otomatik birleştirme ---------------- */
+function amGet(k, d) { try { const v = JSON.parse(localStorage.getItem(k)); return v === null ? d : v; } catch (e) { return d; } }
+function amSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+const amName = (n) => String(n || '').toLocaleLowerCase('tr').replace(/\s+/g, ' ').trim();
+// "Ayır" ile ayrılan ürünün adı kaydedilir; o ad bir daha kendiliğinden birleştirilmez.
+function amBlock(codes) {
+  const names = codes.map(c => amName((state.products.find(p => p.code === c) || {}).name)).filter(Boolean);
+  amSet('amBlocked', [...new Set([...amGet('amBlocked', []), ...names])]);
+}
+let amBusy = false;
+const amFailed = new Set();
+function amPairs() {
+  const blocked = new Set(amGet('amBlocked', []));
+  const groups = new Map();
+  for (const p of state.products) {
+    const n = amName(p.name);
+    if (p.mergedInto || !n || n === 'gereksiz' || n === amName(p.code) || blocked.has(n)) continue;
+    if (!groups.has(n)) groups.set(n, []);
+    groups.get(n).push(p);
+  }
+  const links = (p) => Object.keys({ ...(p.skus || {}), ...(p.productCodes || {}) }).length;
+  const pairs = [];
+  for (const g of groups.values()) {
+    g.sort((a, b) => links(b) - links(a));   // en çok platform kaydı olan ana ürün olur
+    for (const p of g.slice(1)) if (!amFailed.has(p.code)) pairs.push([p.code, g[0].code]);
+  }
+  return pairs;
+}
+async function autoMergeByName() {
+  if (amBusy || amGet('amOn', true) === false) return;
+  const pairs = amPairs();
+  if (!pairs.length) return;
+  amBusy = true;
+  try {
+    if (!amGet('amApproved', false)) {
+      let push = false;
+      try { push = !!(await (await fetch('/api/match-push-settings')).json()).auto; } catch (e) {}
+      const ok = confirm(`Aynı isimli ${pairs.length} ürün kartı birleştirilecek ve bundan sonra bu işlem otomatik yapılacak. Birleşenlerin merkezi stoğu en yüksek değerde ortaklaşır.` + (push ? '\n\nDİKKAT: Otomatik gönderim AÇIK. Stok ve fiyatlar pazaryerlerine de gidecek.' : '') + '\n\nDevam edilsin mi?');
+      amSet(ok ? 'amApproved' : 'amOn', ok);
+      if (!ok) { const cb = document.getElementById('amOn'); if (cb) cb.checked = false; return; }
+    }
+    let done = 0;
+    for (const [from, to] of pairs) {
+      try {
+        const r = await fetch('/api/products/merge', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ from, to }) });
+        const d = await r.json();
+        if (d.ok) done++; else amFailed.add(from);
+      } catch (e) { amFailed.add(from); }
+    }
+    if (done) { toast(done + ' aynı isimli ürün birleştirildi.'); await amLoad(true); }
+  } finally { amBusy = false; }
+}
+function amToggle(on) {
+  amSet('amOn', on);
+  if (on) { amSet('amApproved', false); amFailed.clear(); autoMergeByName(); }
+}
+const amLoad = loadProducts;
+loadProducts = async function (force) { await amLoad(force); await autoMergeByName(); };
+document.getElementById('amOn').checked = amGet('amOn', true) !== false;
 </script>
 </body>
 </html>
