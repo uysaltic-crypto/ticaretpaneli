@@ -406,7 +406,7 @@
 
     <!-- TRENDYOL ÜRÜN AÇ -->
     <div class="panel" id="panel-tynew">
-      <div style="margin-bottom:12px;"><button onclick="idxOpen()">Idefix'e toplu ürün gönder</button></div>
+      <div style="margin-bottom:12px;"><button onclick="idxOpen()">Idefix'e toplu ürün gönder</button> <button onclick="idxOpen(true)">Idefix'te yeni ürün oluştur</button></div>
       <p class="muted" style="margin:0 0 10px; max-width:860px;">Panelde kayıtlı bir ürünü seçip pazaryerlerinde <b>yeni ürün</b> olarak açar. Ortak bilgileri bir kez doldur, gönderilecek platformları işaretle; her platformun kendi kategori/marka/özellik alanı ayrı çıkar. Gönderince ürün platformun onayına girer — sonucu en alttan izleyebilirsin. Görseller https adresli olmalı.</p>
       <div id="tnPlats" class="toolbar" style="gap:8px; margin-bottom:10px; align-items:center; flex-wrap:wrap;">
         <span class="muted">Gönderilecek platformlar:</span>
@@ -4483,18 +4483,65 @@ document.getElementById('amOn').checked = amGet('amOn', true) !== false;
 </script>
 <script>
 /* ---------------- Idefix toplu ürün gönderme ---------------- */
-const idxUi = { items: [], sel: new Set(), price: {}, q: '' };
+const idxUi = { items: [], sel: new Set(), price: {}, q: '', create: false, cat: null, brand: null, attrs: [], cats: [], brands: [] };
 const IDX_REASON = { PRODUCT_BARCODE_NOT_EXIST: 'Idefix kataloğunda yok', PRODUCT_POOL_ALREADY_EXIST: 'Zaten ürünlerinde var', VENDOR_CATEGORY_ACCESS_DENIED: 'Kategori yetkin yok', BRAND_EXCLUSIVE_NOT_AUTHORIZED: 'Marka yetkin yok' };
-const IDX_STATE = { created: 'İşleniyor', waiting_vendor_approve: 'Onayını bekliyor (Idefix paneli)', not_matched: 'Eşleşmedi', failed: 'Başarısız' };
+const IDX_STATE = { created: 'İşleniyor', completed: 'Tamamlandı', waiting_vendor_approve: 'Onayını bekliyor (Idefix paneli)', not_matched: 'Eşleşmedi', failed: 'Başarısız' };
 const idxEl = (id) => document.getElementById(id);
 
-async function idxOpen() {
+function idxFormHtml() {
+  return `<div style="margin-bottom:10px; padding-bottom:10px; border-bottom:1px solid var(--border); font-size:12px;">
+    <div class="muted" style="margin-bottom:6px;">Seçtiğin kategori, marka ve özellikler işaretli ürünlerin HEPSİNE uygulanır; aynı tür ürünleri birlikte gönder.</div>
+    <div class="toolbar" style="gap:8px; flex-wrap:wrap;">
+      <input id="idxCatQ" type="text" placeholder="Kategori ara (örn. vida)" onkeydown="if(event.key==='Enter')idxCats()"><button class="btn-mini" onclick="idxCats()">Kategori ara</button>
+      <input id="idxBrandQ" type="text" placeholder="Marka adı (tam yaz)" onkeydown="if(event.key==='Enter')idxBrands()"><button class="btn-mini" onclick="idxBrands()">Marka ara</button>
+    </div>
+    <div id="idxCatList" style="max-height:14vh; overflow:auto;"></div><div id="idxBrandList"></div>
+    <div id="idxAttrs" class="toolbar" style="gap:8px; flex-wrap:wrap; margin-top:6px; max-height:18vh; overflow:auto;"></div>
+    <div class="toolbar" style="gap:8px; flex-wrap:wrap; margin-top:6px;">
+      KDV % <select id="idxVat"><option>20</option><option>10</option><option>1</option><option>0</option></select>
+      Desi <input id="idxDesi" type="number" value="1" style="width:60px;">
+      Kargoya verme (gün) <input id="idxDays" type="number" value="2" style="width:60px;">
+    </div></div>`;
+}
+async function idxGet(url, box) {
+  idxEl(box).textContent = 'Aranıyor...';
+  try {
+    const d = await (await fetch(url)).json();
+    if (!d.ok) { idxEl(box).textContent = d.error; return null; }
+    return d.items;
+  } catch (e) { idxEl(box).textContent = e.message; return null; }
+}
+async function idxCats() {
+  const list = await idxGet('/api/idx/categories?q=' + encodeURIComponent(idxEl('idxCatQ').value), 'idxCatList');
+  if (!list) return;
+  idxUi.cats = list;
+  idxEl('idxCatList').innerHTML = list.map((c, i) => `<div><button class="btn-mini" style="margin:2px 0; text-align:left;" onclick="idxCat(${i})">${escHtml(c.path)}</button></div>`).join('') || 'Kategori bulunamadı.';
+}
+async function idxCat(i) {
+  idxUi.cat = idxUi.cats[i]; idxUi.attrs = [];
+  idxEl('idxCatList').innerHTML = `Kategori: <b>${escHtml(idxUi.cat.path)}</b>`;
+  const list = await idxGet('/api/idx/attributes?id=' + idxUi.cat.id, 'idxAttrs');
+  if (!list) { idxUi.cat = null; return; }
+  idxUi.attrs = list.sort((a, b) => !!b.required - !!a.required);
+  idxEl('idxAttrs').innerHTML = idxUi.attrs.map((a, k) => `<label>${escHtml(a.attributeTitle)}${a.required ? ' *' : ''}<br>${a.allowCustom
+    ? `<input id="idxA${k}" type="text">`
+    : `<select id="idxA${k}" style="max-width:180px;"><option value="">—</option>${(a.attributeValues || []).map((v) => `<option value="${v.id}">${escHtml(v.name)}</option>`).join('')}</select>`}</label>`).join('');
+}
+async function idxBrands() {
+  const list = await idxGet('/api/idx/brands?q=' + encodeURIComponent(idxEl('idxBrandQ').value), 'idxBrandList');
+  if (!list) return;
+  idxUi.brands = list; idxUi.brand = null;
+  idxEl('idxBrandList').innerHTML = list.map((b, i) => `<button class="btn-mini" onclick="idxUi.brand=idxUi.brands[${i}];idxEl('idxBrandList').innerHTML='Marka: <b>'+escHtml(idxUi.brand.title)+'</b>'">${escHtml(b.title)} seç</button>`).join(' ') || 'Marka bulunamadı — adı Idefix\'te yazıldığı gibi dene.';
+}
+async function idxOpen(create) {
+  Object.assign(idxUi, { create: !!create, cat: null, brand: null, attrs: [] });
   idxEl('idxModal')?.remove();
   const w = document.createElement('div');
   w.id = 'idxModal'; w.className = 'cmodal-back';
   w.innerHTML = `<div class="cmodal" style="max-width:820px;">
-    <div class="cmodal-head"><span>Idefix'e toplu ürün gönder</span><button class="cmodal-x" onclick="idxEl('idxModal').remove()">×</button></div>
+    <div class="cmodal-head"><span>${create ? "Idefix'te yeni ürün oluştur" : "Idefix'e toplu ürün gönder"}</span><button class="cmodal-x" onclick="idxEl('idxModal').remove()">×</button></div>
     <div class="cmodal-body">
+      ${create ? idxFormHtml() : ''}
       <div class="toolbar" style="gap:8px; flex-wrap:wrap; margin-bottom:8px;">
         <span class="muted">Fiyat kaynağı:</span>
         <select id="idxBase" onchange="idxReprice()"><option value="ty">Trendyol</option><option value="hb">Hepsiburada</option><option value="n11">N11</option><option value="pz">Pazarama</option><option value="cs">Çiçeksepeti</option><option value="koctas">Koçtaş</option></select>
@@ -4514,7 +4561,7 @@ async function idxOpen() {
   </div>`;
   document.body.appendChild(w);
   try {
-    const d = await (await fetch('/api/idx/candidates')).json();
+    const d = await (await fetch('/api/idx/candidates' + (create ? '?all=1' : ''))).json();
     idxUi.items = d.items || []; idxUi.sel.clear(); idxUi.q = '';
     idxReprice();
   } catch (e) { idxEl('idxInfo').textContent = 'Ürünler alınamadı: ' + e.message; }
@@ -4561,13 +4608,27 @@ async function idxSend() {
   const items = idxUi.items.filter((p) => idxUi.sel.has(p.code) && idxReady(p)).map((p) => ({ code: p.code, price: idxUi.price[p.code] }));
   const out = idxEl('idxOut'), btn = idxEl('idxSendBtn');
   if (!items.length) { out.textContent = 'Önce ürün seç.'; return; }
+  let url = '/api/idx/fast-listing', body = { items };
+  if (idxUi.create) {
+    if (!idxUi.cat || !idxUi.brand) { out.textContent = 'Önce kategori ve marka seç.'; return; }
+    if (items.length > 100) { out.textContent = 'Bir seferde en çok 100 ürün oluşturulur.'; return; }
+    const attributes = [], missing = [];
+    idxUi.attrs.forEach((a, i) => {
+      const v = String(idxEl('idxA' + i).value).trim();
+      if (!v) { if (a.required) missing.push(a.attributeTitle); return; }
+      attributes.push({ attributeId: a.attributeId, attributeValueId: a.allowCustom ? null : Number(v), customAttributeValue: a.allowCustom ? v : null });
+    });
+    if (missing.length) { out.textContent = 'Zorunlu özellik eksik: ' + missing.join(', '); return; }
+    url = '/api/idx/create';
+    body = { items, attributes, categoryId: idxUi.cat.id, brandId: idxUi.brand.id, vatRate: idxEl('idxVat').value, desi: idxEl('idxDesi').value, days: idxEl('idxDays').value };
+  }
   if (btn.dataset.ok !== String(items.length)) { // ikinci tık onaydır
     btn.dataset.ok = String(items.length); btn.textContent = `${items.length} ürün gönderilsin mi? Tekrar bas`; return;
   }
   btn.disabled = true; out.textContent = 'Gönderiliyor...';
   try {
-    const d = await (await fetch('/api/idx/fast-listing', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ items }) })).json();
-    out.textContent = d.ok ? `${d.sent} ürün gönderildi. Birkaç dakika sonra "Sonuçları sorgula"ya bas.` : `${d.sent || 0} ürün gitti. Hata: ${d.error}`;
+    const d = await (await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json();
+    out.textContent = d.ok ? `${d.sent} ürün gönderildi. Birkaç dakika sonra "Sonuçları sorgula"ya bas.${(d.skipped || []).length ? ' Atlanan: ' + d.skipped.join(' | ') : ''}` : `${d.sent || 0} ürün gitti. Hata: ${d.error}`;
     if (d.ok) { idxUi.sel.clear(); idxRender(); }
   } catch (e) { out.textContent = 'Hata: ' + e.message; }
   btn.disabled = false; delete btn.dataset.ok; btn.textContent = 'Seçilenleri gönder';
@@ -4575,7 +4636,7 @@ async function idxSend() {
 async function idxResults() {
   const out = idxEl('idxOut'); out.textContent = 'Sorgulanıyor...';
   try {
-    const d = await (await fetch('/api/idx/fast-listing-result')).json();
+    const d = await (await fetch('/api/idx/fast-listing-result' + (idxUi.create ? '?type=create' : ''))).json();
     if (!d.ok) { out.textContent = d.error; return; }
     const count = {};
     const rows = d.items.map((x) => {
