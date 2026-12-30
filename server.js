@@ -2684,7 +2684,7 @@ app.get("/api/idx/fast-listing-result", requireAuth, async (req, res) => {
   const items = new Map(), errors = [];
   for (const b of idxBatches) { // yeniden eskiye: her barkodun en son sonucu kalır
     try {
-      const data = await idxCall("post", `/pim/catalog/${idxVendor()}/fast-listing-result/${encodeURIComponent(b.id)}`);
+      const data = await idxCall("get", `/pim/catalog/${idxVendor()}/fast-listing-result/${encodeURIComponent(b.id)}`);
       (data?.items || []).forEach((it) => {
         if (items.has(it.barcode)) return;
         const why = [].concat(it.failureReasons || []).map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(", ");
