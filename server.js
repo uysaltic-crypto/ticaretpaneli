@@ -2626,6 +2626,77 @@ app.get("/api/idx-debug", requireAuth, async (req, res) => {
   }
 });
 
+/* ---------------- Idefix toplu ürün gönderme (Hızlı Ürün Ekleme) ----------------
+   Yalnızca Idefix kataloğunda barkodu zaten olan ürünler eşleşir. */
+let idxBatches = loadJSON("idx-batches.json", []); // [{ id, date, count }]
+
+function idxValidBarcode(b) {
+  if (!/^(\d{8}|\d{12,14})$/.test(b)) return false;
+  const d = b.split("").reverse().map(Number);
+  return d.reduce((s, n, i) => s + n * (i % 2 ? 3 : 1), 0) % 10 === 0;
+}
+
+function idxCandidates() {
+  const seen = new Set(), out = [];
+  for (const [code, p] of Object.entries(products)) {
+    if (p.skus?.idx) continue; // zaten Idefix'e bağlı
+    const barcode = [code, ...Object.values(p.skus || {})].map((x) => String(x || "").trim()).find(idxValidBarcode);
+    if (!barcode || seen.has(barcode)) continue;
+    seen.add(barcode);
+    const stock = Math.max(0, Math.floor(Number(products[resolveRoot(code)]?.centralStock) || 0));
+    out.push({ code, barcode, name: p.name || "", stock, prices: p.prices || {} });
+  }
+  return out;
+}
+
+app.get("/api/idx/candidates", requireAuth, (req, res) => res.json({ ok: true, items: idxCandidates() }));
+
+app.post("/api/idx/fast-listing", requireAuth, async (req, res) => {
+  if (!idxConfigured()) return res.status(400).json({ ok: false, error: "Idefix API bilgisi eksik." });
+  const byCode = new Map(idxCandidates().map((c) => [c.code, c]));
+  const items = [];
+  for (const r of Array.isArray(req.body?.items) ? req.body.items : []) {
+    const c = byCode.get(String(r.code));
+    const price = Math.round(Number(r.price) * 100) / 100;
+    if (!c || !(price > 0) || !c.name || !c.stock) continue;
+    items.push({ barcode: c.barcode, title: c.name, vendorStockCode: c.code, price, comparePrice: price, inventoryQuantity: c.stock });
+  }
+  if (!items.length) return res.status(400).json({ ok: false, error: "Gönderilecek geçerli ürün yok (ad, stok ve fiyat gerekli)." });
+  let sent = 0;
+  try {
+    for (let i = 0; i < items.length; i += 100) {
+      const chunk = items.slice(i, i + 100);
+      const data = await idxCall("post", `/pim/catalog/${idxVendor()}/fast-listing`, { data: { items: chunk } });
+      if (!data?.batchRequestId) throw new Error("batchRequestId dönmedi: " + JSON.stringify(data).slice(0, 200));
+      idxBatches = [{ id: data.batchRequestId, date: Date.now(), count: chunk.length }, ...idxBatches].slice(0, 30);
+      saveJSON("idx-batches.json", idxBatches);
+      sent += chunk.length;
+      await sleepMs(500);
+    }
+    res.json({ ok: true, sent });
+  } catch (e) {
+    res.status(502).json({ ok: false, sent, error: idxErr(e) });
+  }
+});
+
+app.get("/api/idx/fast-listing-result", requireAuth, async (req, res) => {
+  if (!idxConfigured()) return res.status(400).json({ ok: false, error: "Idefix API bilgisi eksik." });
+  const items = new Map(), errors = [];
+  for (const b of idxBatches) { // yeniden eskiye: her barkodun en son sonucu kalır
+    try {
+      const data = await idxCall("post", `/pim/catalog/${idxVendor()}/fast-listing-result/${encodeURIComponent(b.id)}`);
+      (data?.items || []).forEach((it) => {
+        if (items.has(it.barcode)) return;
+        const why = [].concat(it.failureReasons || []).map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(", ");
+        const m = it.matchedProduct;
+        items.set(it.barcode, { barcode: it.barcode, title: it.title || "", status: it.status || "", why, matched: m?.title || m?.name || "" });
+      });
+    } catch (e) { errors.push(idxErr(e)); }
+    await sleepMs(300);
+  }
+  res.json({ ok: true, items: [...items.values()], error: errors[0] || null });
+});
+
 /* ==================================================================
    PLATFORM KAYDI — yeni bir pazaryeri eklemek için buraya bir satır
 ================================================================== */
