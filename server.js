@@ -2109,6 +2109,8 @@ async function pushListingToPlatform(platformId, sku, quantity, price) {
     }
     case "pz":
       return pushListingToPazarama(sku, quantity, price);
+    case "amz":
+      return amzUpdate(sku, quantity, price);
     case "ptt":
       return pushListingToPtt(sku, quantity, price);
     case "idx":
@@ -2899,6 +2901,120 @@ app.get("/api/ptt-debug", requireAuth, async (req, res) => {
   } catch (e) { res.status(502).json({ ok: false, error: pttErr(e) }); }
 });
 
+/* ==================================================================
+   AMAZON.COM.TR (SP-API, Orders v2026-01-01)
+   - Render > Environment: AMZ_CLIENT_ID, AMZ_CLIENT_SECRET, AMZ_REFRESH_TOKEN, AMZ_SELLER_ID
+   - Bağlantı testi: /api/amz-debug?what=orders | products
+================================================================== */
+const AMZ_API = "https://sellingpartnerapi-eu.amazon.com";
+const AMZ_MARKET = "A33AVAJ2PDY3EV";
+const amzEnv = (k) => String(process.env[k] || "").trim();
+const amzConfigured = () => ["AMZ_CLIENT_ID", "AMZ_CLIENT_SECRET", "AMZ_REFRESH_TOKEN", "AMZ_SELLER_ID"].every(amzEnv);
+const amzErr = (e) => e.response?.data ? `Amazon hata ${e.response.status}: ${JSON.stringify(e.response.data).slice(0, 250)}` : `Amazon: ${e.message}`;
+let amzTok = null;
+async function amzCall(method, apiPath, { params, data } = {}) {
+  if (!amzTok || amzTok.until < Date.now()) {
+    const r = await axios.post("https://api.amazon.com/auth/o2/token", new URLSearchParams({ grant_type: "refresh_token",
+      refresh_token: amzEnv("AMZ_REFRESH_TOKEN"), client_id: amzEnv("AMZ_CLIENT_ID"), client_secret: amzEnv("AMZ_CLIENT_SECRET") }).toString(),
+      { headers: { "Content-Type": "application/x-www-form-urlencoded" }, timeout: 30000 });
+    amzTok = { value: r.data.access_token, until: Date.now() + (r.data.expires_in - 60) * 1000 };
+  }
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return (await axios({ method, url: AMZ_API + apiPath, params, data, timeout: 30000, headers: { "x-amz-access-token": amzTok.value } })).data;
+    } catch (e) {
+      if (e.response?.status !== 429 || attempt >= 3) throw e;
+      await sleepMs(5000 * (attempt + 1));
+    }
+  }
+}
+function normalizeAmzOrder(o) {
+  const lines = (o.orderItems || []).map((i) => ({ barcode: String(i.product?.sellerSku || "").trim(), quantity: Number(i.quantityOrdered || 0), name: i.product?.title || "" }));
+  const addr = o.recipient?.deliveryAddress || {};
+  const raw = o.fulfillment?.fulfillmentStatus || "";
+  const names = { PENDING: "Ödeme bekliyor", PENDING_AVAILABILITY: "Ön sipariş", UNSHIPPED: "Hazırlanabilir", PARTIALLY_SHIPPED: "Kısmen kargoda", SHIPPED: "Kargoda", CANCELLED: "İptal edildi", UNFULFILLABLE: "Karşılanamıyor" };
+  return {
+    platform: "amz", orderNumber: String(o.orderId), packageId: String(o.orderId),
+    customer: addr.name || "Amazon müşterisi", city: addr.city || "",
+    productSummary: lines.map((l) => `${l.name || l.barcode} x${l.quantity}`).join(", ") || "—",
+    amount: Number(o.proceeds?.grandTotal?.amount) || 0,
+    status: (names[raw] || raw || "—") + (o.fulfillment?.fulfilledBy === "AMAZON" ? " (FBA)" : ""),
+    rawStatus: raw, fba: o.fulfillment?.fulfilledBy === "AMAZON", date: Date.parse(o.createdTime) || null, lines,
+    ...pickCargo(o),
+  };
+}
+async function amzOrdersWindow(a, b) {
+  const out = [];
+  const params = { marketplaceIds: AMZ_MARKET, createdAfter: new Date(a).toISOString(), includedData: "RECIPIENT,PROCEEDS,FULFILLMENT", maxResultsPerPage: 100 };
+  const end = Math.min(b, Date.now() - 180000);
+  if (end > a) params.createdBefore = new Date(end).toISOString();
+  for (let page = 0; page < 30; page++) {
+    const d = await amzCall("get", "/orders/2026-01-01/orders", { params });
+    out.push(...(d.orders || []).map(normalizeAmzOrder));
+    if (!d.pagination?.nextToken) break;
+    params.paginationToken = d.pagination.nextToken;
+    await sleepMs(2000);
+  }
+  return out;
+}
+// FBA (Amazon deposu), iptal ve ödemesi bekleyen siparişler kendi stoğundan düşülmez
+const amzNoStock = (o) => o.fba || ["CANCELLED", "PENDING", "PENDING_AVAILABILITY", "UNFULFILLABLE"].includes(o.rawStatus);
+async function fetchAmazonOrders() {
+  if (!amzConfigured()) return { platform: "amz", error: "Amazon API bilgileri eksik (AMZ_CLIENT_ID / AMZ_CLIENT_SECRET / AMZ_REFRESH_TOKEN / AMZ_SELLER_ID).", orders: [] };
+  try {
+    const all = await amzOrdersWindow(Date.now() - 14 * 86400000, Date.now());
+    return { platform: "amz", error: null, orders: all.filter((o) => !amzNoStock(o)), displayOnly: all.filter(amzNoStock) };
+  } catch (e) { return { platform: "amz", error: amzErr(e), orders: [] }; }
+}
+async function fetchStockAmazon() {
+  if (!amzConfigured()) return { platform: "amz", error: "Amazon API bilgileri eksik.", rows: [] };
+  try {
+    const base = "/reports/2021-06-30";
+    const { reportId } = await amzCall("post", `${base}/reports`, { data: { reportType: "GET_MERCHANT_LISTINGS_ALL_DATA", marketplaceIds: [AMZ_MARKET] } });
+    let rep = {};
+    for (let i = 0; i < 36 && !["DONE", "CANCELLED", "FATAL"].includes(rep.processingStatus); i++) {
+      await sleepMs(5000);
+      rep = await amzCall("get", `${base}/reports/${reportId}`);
+    }
+    if (rep.processingStatus !== "DONE") throw new Error("ürün raporu hazır değil (" + rep.processingStatus + "), birkaç dakika sonra tekrar dene");
+    const doc = await amzCall("get", `${base}/documents/${rep.reportDocumentId}`);
+    const file = await axios.get(doc.url, { responseType: "arraybuffer", timeout: 60000 });
+    let buf = Buffer.from(file.data);
+    if (doc.compressionAlgorithm === "GZIP") buf = zlib.gunzipSync(buf);
+    const charset = /charset=([\w-]+)/i.exec(file.headers["content-type"] || "")?.[1] || "utf-8";
+    const [head, ...body] = new TextDecoder(charset).decode(buf).split(/\r?\n/).filter(Boolean).map((l) => l.split("\t"));
+    if (!head.includes("seller-sku")) throw new Error("rapor başlıkları tanınmadı: " + head.join(", ").slice(0, 200));
+    const rows = body.map((c) => {
+      const get = (k) => c[head.indexOf(k)] || "";
+      return { barcode: get("seller-sku").trim(), stock: Number(get("quantity")) || 0, name: get("item-name"), price: Number(get("price")) || undefined, productCode: get("asin1") || undefined, fc: get("fulfillment-channel") };
+    }).filter((r) => r.barcode && !/^AMAZON/i.test(r.fc)).map(({ fc, ...r }) => r);
+    return { platform: "amz", error: null, rows };
+  } catch (e) { return { platform: "amz", error: amzErr(e), rows: [] }; }
+}
+async function amzUpdate(sku, quantity, price) {
+  if (!amzConfigured()) return { ok: false, message: "Amazon API bilgisi eksik." };
+  const patches = [{ op: "replace", path: "/attributes/fulfillment_availability", value: [{ fulfillment_channel_code: "DEFAULT", quantity: Math.max(0, Math.floor(Number(quantity) || 0)) }] }];
+  if (Number(price) > 0) patches.push({ op: "replace", path: "/attributes/purchasable_offer", value: [{ marketplace_id: AMZ_MARKET, currency: "TRY", our_price: [{ schedule: [{ value_with_tax: Number(price) }] }] }] });
+  try {
+    const r = await amzCall("patch", `/listings/2021-08-01/items/${encodeURIComponent(amzEnv("AMZ_SELLER_ID"))}/${encodeURIComponent(sku)}`,
+      { params: { marketplaceIds: AMZ_MARKET }, data: { productType: "PRODUCT", patches } });
+    return r.status === "ACCEPTED" ? { ok: true, message: "Amazon kabul etti (yansıması birkaç dakika sürebilir)" }
+      : { ok: false, message: (r.issues || []).map((i) => i.message).join(" | ") || "Amazon reddetti" };
+  } catch (e) { return { ok: false, message: amzErr(e) }; }
+}
+const pushStockToAmazon = (sku, quantity) => amzUpdate(sku, quantity);
+app.get("/api/amz-debug", requireAuth, async (req, res) => {
+  if (!amzConfigured()) return res.status(400).json({ ok: false, error: "AMZ_ değişkenleri eksik." });
+  try {
+    if (req.query.what === "products") {
+      const r = await fetchStockAmazon();
+      return res.json({ ok: !r.error, error: r.error, adet: r.rows.length, ornek: r.rows.slice(0, 3) });
+    }
+    const orders = await amzOrdersWindow(Date.now() - 14 * 86400000, Date.now());
+    res.json({ ok: true, adet: orders.length, durumlar: [...new Set(orders.map((o) => o.status))] });
+  } catch (e) { res.status(502).json({ ok: false, error: amzErr(e) }); }
+});
+
 const PLATFORMS = [
   { id: "hb", name: "Hepsiburada", color: "#FF6A00", configured: hbConfigured, fetchOrders: fetchHepsiburadaOrders, pushStock: pushStockToHepsiburada, fetchStock: fetchStockHepsiburada, stockPullVerified: false, verified: true, panelUrl: "https://merchant.hepsiburada.com/" },
   { id: "ty", name: "Trendyol", color: "#00C2B2", configured: tyConfigured, fetchOrders: fetchTrendyolOrders, pushStock: pushStockToTrendyol, fetchStock: fetchStockTrendyol, stockPullVerified: true, verified: true, panelUrl: "https://partner.trendyol.com/" },
@@ -2913,6 +3029,7 @@ const PLATFORMS = [
   { id: "pz", name: "Pazarama", color: "#2D6CDF", configured: pzConfigured, fetchOrders: fetchPazaramaOrders, pushStock: pushStockToPazarama, fetchStock: fetchStockPazarama, stockPullVerified: false, verified: false, panelUrl: "https://isortagim.pazarama.com/" },
   { id: "idx", name: "Idefix", color: "#E4002B", configured: idxConfigured, fetchOrders: fetchIdefixOrders, pushStock: pushStockToIdefix, fetchStock: fetchStockIdefix, stockPullVerified: false, verified: false },
   { id: "ptt", name: "PttAVM", color: "#FFC20E", configured: pttConfigured, fetchOrders: fetchPttOrders, pushStock: pushStockToPtt, fetchStock: fetchStockPtt, stockPullVerified: false, verified: false, panelUrl: "https://tedarikci.pttavm.com/" },
+  { id: "amz", name: "Amazon", color: "#232F3E", configured: amzConfigured, fetchOrders: fetchAmazonOrders, pushStock: pushStockToAmazon, fetchStock: fetchStockAmazon, stockPullVerified: false, verified: false, panelUrl: "https://sellercentral.amazon.com.tr/" },
 ];
 
 /* ==================================================================
@@ -3499,7 +3616,7 @@ async function processNewOrdersAndSync(ordersByPlatform) {
       return;
     }
     // Idefix: bağlanma anından ÖNCEKİ siparişlerden stok düşülmez (eski kurulumlardaki "*" işareti de dahil)
-    if ((pid === "idx" && idxConfigured()) || (pid === "ptt" && pttConfigured())) {
+    if ((pid === "idx" && idxConfigured()) || (pid === "ptt" && pttConfigured()) || (pid === "amz" && amzConfigured())) {
       let mark = [...baselined].find((x) => x.startsWith(`${pid}-since:`));
       if (!mark) { mark = `${pid}-since:${Date.now()}`; baselined.add(mark); baselineChanged = true; }
       const since = Number(mark.split(":")[1]);
@@ -3679,6 +3796,9 @@ async function fetchOrdersRange(pid, from, to) {
   } else if (pid === "pz") {
     if (!pzConfigured()) throw new Error("Pazarama API bilgisi eksik.");
     for (const [a, b] of windows(7 * DAY)) await tryWin("Pazarama", async () => { out.push(...(await pzOrdersWindow(a, b + 60000))); });
+  } else if (pid === "amz") {
+    if (!amzConfigured()) throw new Error("Amazon API bilgisi eksik.");
+    for (const [a, b] of windows(30 * DAY)) await tryWin("Amazon", async () => { out.push(...(await amzOrdersWindow(a, b))); });
   } else if (pid === "ptt") {
     if (!pttConfigured()) throw new Error("PttAVM API bilgisi eksik.");
     for (const [a, b] of windows(30 * DAY)) await tryWin("PttAVM", async () => { out.push(...(await pttOrdersWindow(a, b))); });
@@ -4200,7 +4320,7 @@ function bfInvoiceModel(order, vatRate, uuid) {
   const name = clean(order.customer, 100) || "Müşteri";
   const city = clean(order.city, 50) || "Merkez", town = clean(order.district, 50) || city;
   const addr = clean(order.address, 300) || `${town} / ${city}`;
-  const platName = ({ hb: "Hepsiburada", ty: "Trendyol", n11: "N11", cs: "Çiçeksepeti", koctas: "Koçtaş", pz: "Pazarama", idx: "Idefix", ptt: "PttAVM", store: "Mağaza" })[order.platform] || order.platform;
+  const platName = ({ hb: "Hepsiburada", ty: "Trendyol", n11: "N11", cs: "Çiçeksepeti", koctas: "Koçtaş", pz: "Pazarama", idx: "Idefix", ptt: "PttAVM", amz: "Amazon", store: "Mağaza" })[order.platform] || order.platform;
   const prodLabel = (() => {
     const fromLines = (order.lines || []).map((l) => { const n = clean(l.name, 200); return n ? (Number(l.quantity) > 1 ? `${n} x${Number(l.quantity)}` : n) : ""; }).filter(Boolean).join(", ");
     const ps = clean(order.productSummary, 250);
@@ -4531,7 +4651,7 @@ function buildEArchiveXml({ id, uuid, order, vatRate, sup, now, variant = 0 }) {
     const ps = String(order.productSummary || "").replace(/\s+/g, " ").trim();
     return (fromLines || (ps && ps !== "—" ? ps : "")).slice(0, 250);
   })();
-  const platName = ({ hb: "Hepsiburada", ty: "Trendyol", n11: "N11", cs: "Çiçeksepeti", koctas: "Koçtaş", pz: "Pazarama", idx: "Idefix", ptt: "PttAVM", store: "Mağaza" })[order.platform] || order.platform;
+  const platName = ({ hb: "Hepsiburada", ty: "Trendyol", n11: "N11", cs: "Çiçeksepeti", koctas: "Koçtaş", pz: "Pazarama", idx: "Idefix", ptt: "PttAVM", amz: "Amazon", store: "Mağaza" })[order.platform] || order.platform;
   return `<?xml version="1.0" encoding="UTF-8"?>
 <Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2" xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2" xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2" xmlns:ext="urn:oasis:names:specification:ubl:schema:xsd:CommonExtensionComponents-2" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
 <ext:UBLExtensions><ext:UBLExtension><ext:ExtensionContent/></ext:UBLExtension></ext:UBLExtensions>

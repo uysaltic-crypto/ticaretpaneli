@@ -270,6 +270,7 @@
           <option value="koctas">Koçtaş</option>
           <option value="idx">Idefix</option>
           <option value="ptt">PttAVM</option>
+          <option value="amz">Amazon</option>
         </select>
         <button class="ghost" id="invBackfillBtn" onclick="invBackfill()">Yukarıdaki tarih aralığındaki siparişleri çek</button>
         <span class="muted" style="font-size:12px;">(en fazla 62 gün; stok düşülmez)</span>
@@ -990,7 +991,7 @@ async function invBackfill() {
   const f = document.getElementById('invFrom').value, t = document.getElementById('invTo').value;
   if (!f || !t) { toast('Önce yukarıdaki Tarih alanlarından başlangıç ve bitiş tarihini seç.'); return; }
   const sel = document.getElementById('invBackfillPlatform').value;
-  const names = { hb: 'Hepsiburada', ty: 'Trendyol', n11: 'N11', cs: 'Çiçeksepeti', koctas: 'Koçtaş', pz: 'Pazarama', idx: 'Idefix', ptt: 'PttAVM' };
+  const names = { hb: 'Hepsiburada', ty: 'Trendyol', n11: 'N11', cs: 'Çiçeksepeti', koctas: 'Koçtaş', pz: 'Pazarama', idx: 'Idefix', ptt: 'PttAVM', amz: 'Amazon' };
   const list = sel === 'all' ? Object.keys(names) : [sel];
   const btn = document.getElementById('invBackfillBtn');
   const orig = btn.textContent;
@@ -1133,7 +1134,7 @@ async function ordBackfill() {
   if (!(from <= to)) { toast('Başlangıç tarihi bitişten sonra olamaz.'); return; }
   const days = Math.round((to - from) / 86400000) + 1;
   if (days > 400) { toast('Tek seferde en fazla 400 gün çekilebilir.'); return; }
-  const names = { hb: 'Hepsiburada', ty: 'Trendyol', n11: 'N11', cs: 'Çiçeksepeti', koctas: 'Koçtaş', pz: 'Pazarama', idx: 'Idefix', ptt: 'PttAVM' };
+  const names = { hb: 'Hepsiburada', ty: 'Trendyol', n11: 'N11', cs: 'Çiçeksepeti', koctas: 'Koçtaş', pz: 'Pazarama', idx: 'Idefix', ptt: 'PttAVM', amz: 'Amazon' };
   const sel = document.getElementById('ordPlat').value;
   const plats = (sel && names[sel]) ? [sel] : state.platforms.filter(p => p.configured && names[p.id]).map(p => p.id);
   if (!plats.length) { toast('Çekilecek platform yok.'); return; }
@@ -1511,7 +1512,7 @@ function getChildren(code) {
 // Platform logoları: her kutuda ayrı <img>/istek YOK — platform başına bir kez CSS sınıfı
 // üretilir. Kendi logonu koymak istersen proje klasörüne logos/<id>.png (hb, ty, n11, cs,
 // koctas) at; dosya varsa (tek seferlik kontrolle) o kullanılır, yoksa renkli simge görünür.
-const PLATFORM_MARKS = { hb: 'h', ty: 't', n11: 'n', cs: 'ç', koctas: 'K', pz: 'p', idx: 'i', ptt: 'P' };
+const PLATFORM_MARKS = { hb: 'h', ty: 't', n11: 'n', cs: 'ç', koctas: 'K', pz: 'p', idx: 'i', ptt: 'P', amz: 'a' };
 let logoStyleEl = null;
 const logoReady = new Set();
 function ensureLogoStyles() {
