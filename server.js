@@ -2607,8 +2607,20 @@ app.get("/api/idx-debug", requireAuth, async (req, res) => {
       const data = await idxCall("get", `/oms/${idxVendor()}/list`, { params: { page: 1, limit: 2 } });
       return res.json({ ok: true, toplam: data?.totalCount, normalize: (data?.items || []).map(normalizeIdxShipment) });
     }
-    const data = await idxCall("get", `/pim/catalog/${idxVendor()}/inventory/list`, { params: { page: 1, limit: 3 } });
-    res.json({ ok: true, ham: (data?.items || []).slice(0, 3) });
+    // Ham yanıtlar: envanter (sayfa parametreli / parametresiz) ve "Ürünlerim" listesi
+    const probe = async (path, params) => {
+      try {
+        const d = await idxCall("get", path, { params });
+        return { alanlar: d && typeof d === "object" ? Object.keys(d) : typeof d, ham: JSON.stringify(d ?? null).slice(0, 700) };
+      } catch (e) { return { hata: idxErr(e), status: e.response?.status || null }; }
+    };
+    const inv = `/pim/catalog/${idxVendor()}/inventory/list`;
+    res.json({
+      ok: true,
+      envanter: await probe(inv, { page: 1, limit: 3 }),
+      envanterParametresiz: await probe(inv),
+      urunlerim: await probe(`/pim/pool/${idxVendor()}/list`, { page: 1, limit: 3 }),
+    });
   } catch (e) {
     res.status(502).json({ ok: false, error: idxErr(e), status: e.response?.status || null });
   }
