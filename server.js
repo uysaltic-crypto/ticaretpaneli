@@ -2109,6 +2109,8 @@ async function pushListingToPlatform(platformId, sku, quantity, price) {
     }
     case "pz":
       return pushListingToPazarama(sku, quantity, price);
+    case "idx":
+      return pushListingToIdefix(sku, quantity, price);
     case "koctas": {
       const stockRes = await pl.pushStock(sku, quantity);
       const priceRes = await pushPriceToKoctas(sku, price);
@@ -2416,6 +2418,203 @@ app.get("/api/pz-debug", requireAuth, async (req, res) => {
 });
 
 /* ==================================================================
+   IDEFIX (developer.idefix.com)
+   - Render > Environment: IDEFIX_VENDOR_ID, IDEFIX_API_KEY, IDEFIX_API_SECRET
+   - Yetki: X-API-KEY = base64(ApiKey:ApiSecret)
+   - Resmi dokümana göre yazıldı, canlı doğrulama için /api/idx-debug kullan.
+================================================================== */
+const IDX_API = "https://merchantapi.idefix.com";
+
+function idxConfigured() {
+  return !!(process.env.IDEFIX_VENDOR_ID && process.env.IDEFIX_API_KEY && process.env.IDEFIX_API_SECRET);
+}
+const idxVendor = () => encodeURIComponent(String(process.env.IDEFIX_VENDOR_ID).trim());
+
+function idxErr(e) {
+  const st = e.response?.status;
+  if (st === 401) return "Idefix kimlik doğrulama hatası — Satıcı ID / API Key / Secret'i kontrol et.";
+  if (e.response?.data) return `Idefix hata${st ? " " + st : ""}: ${typeof e.response.data === "string" ? e.response.data.slice(0, 200) : JSON.stringify(e.response.data).slice(0, 250)}`;
+  return `Idefix: ${e.message}`;
+}
+
+async function idxCall(method, apiPath, { params, data } = {}) {
+  const token = Buffer.from(`${String(process.env.IDEFIX_API_KEY).trim()}:${String(process.env.IDEFIX_API_SECRET).trim()}`).toString("base64");
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const resp = await axios({ method, url: IDX_API + apiPath, params, data, timeout: 30000, headers: { "X-API-KEY": token, Accept: "application/json" } });
+      return resp.data;
+    } catch (e) {
+      if (e.response?.status !== 429 || attempt >= 3) throw e;
+      await sleepMs((Number(e.response.headers?.["retry-after"]) || 2) * 1000);
+    }
+  }
+}
+
+// Sayfalı listeleri sonuna kadar okur (aynı sayfa tekrar gelirse durur)
+async function idxPaged(apiPath, key, params = {}) {
+  const out = [];
+  let prevFirst = null;
+  for (let page = 1; page <= 200; page++) {
+    const data = await idxCall("get", apiPath, { params: { ...params, page, limit: 100 } });
+    const arr = data?.[key] || [];
+    const first = arr[0] ? String(arr[0].id || arr[0].barcode) : null;
+    if (!arr.length || (page > 1 && first === prevFirst)) break;
+    prevFirst = first;
+    out.push(...arr);
+    await sleepMs(300);
+  }
+  return out;
+}
+
+const IDX_STATUS = {
+  created: "Sipariş alındı", shipment_ready: "Hazırlanabilir", shipment_picking: "Hazırlanıyor", shipment_invoiced: "Faturalandı",
+  shipment_in_cargo: "Kargoda", shipment_delivered: "Teslim edildi", shipment_undeliver: "Teslim edilemedi",
+  shipment_approved: "Tamamlandı", shipment_cancelled: "İptal edildi", shipment_unsupplied: "Tedarik edilemedi",
+};
+
+function normalizeIdxShipment(o) {
+  const lines = new Map();
+  (o.items || []).forEach((it) => {
+    const barcode = String(it.barcode || it.merchantSku || "").trim();
+    const prev = lines.get(barcode) || { barcode, quantity: 0, name: it.productName || "" };
+    prev.quantity += Number(it.quantity || 1);
+    lines.set(barcode, prev);
+  });
+  const arr = [...lines.values()];
+  const addr = o.shippingAddress || {};
+  return {
+    platform: "idx",
+    orderNumber: String(o.orderNumber || o.id || "—"),
+    packageId: String(o.id || ""),
+    customer: o.customerContactName || addr.fullName || "Müşteri",
+    city: addr.city || "",
+    productSummary: arr.map((l) => `${l.name || l.barcode || "Ürün"} x${l.quantity}`).join(", ") || "—",
+    amount: Number(o.discountedTotalPrice ?? o.totalPrice) || 0,
+    status: IDX_STATUS[o.status] || o.status || "—",
+    date: Date.parse(o.orderDate || o.createdAt) || null,
+    lines: arr,
+    ...pickCargo(o),
+  };
+}
+
+const idxTime = (ms) => new Date(ms + 3 * 3600000).toISOString().slice(0, 19).replace("T", " ").replace(/-/g, "/"); // TR saati
+
+// Bölünen (shipment_split) sevkiyatların yerine yenileri geldiği için listeye alınmaz
+async function idxShipments(a, b) {
+  const items = await idxPaged(`/oms/${idxVendor()}/list`, "items", { startDate: idxTime(a), endDate: idxTime(b) });
+  return items.filter((o) => o.status !== "shipment_split");
+}
+
+async function fetchIdefixOrders() {
+  if (!idxConfigured()) return { platform: "idx", error: "Idefix API bilgileri eksik (IDEFIX_VENDOR_ID / IDEFIX_API_KEY / IDEFIX_API_SECRET).", orders: [] };
+  try {
+    const now = Date.now();
+    const all = await idxShipments(now - 14 * 86400000, now + 3600000);
+    const dead = (o) => o.status === "shipment_cancelled" || o.status === "shipment_unsupplied";
+    return {
+      platform: "idx", error: null,
+      orders: all.filter((o) => !dead(o)).map(normalizeIdxShipment),
+      displayOnly: all.filter(dead).map(normalizeIdxShipment), // iptaller stok düşmez
+    };
+  } catch (e) {
+    return { platform: "idx", error: idxErr(e), orders: [] };
+  }
+}
+
+const idxInventory = () => idxPaged(`/pim/catalog/${idxVendor()}/inventory/list`, "items");
+
+async function fetchStockIdefix() {
+  if (!idxConfigured()) return { platform: "idx", error: "Idefix API bilgileri eksik.", rows: [] };
+  try {
+    const inv = await idxInventory();
+    // Ad ve resim "Ürünlerim" listesinden gelir; alınamazsa stok/fiyat yine döner
+    let pool = [];
+    try { pool = await idxPaged(`/pim/pool/${idxVendor()}/list`, "products"); } catch (e) { console.log("[idefix] ürün adları alınamadı:", idxErr(e)); }
+    const info = new Map(pool.map((p) => [String(p.barcode), p]));
+    const rows = inv.filter((it) => it.barcode).map((it) => {
+      const p = info.get(String(it.barcode));
+      return {
+        barcode: String(it.barcode).trim(),
+        stock: Number(it.inventoryQuantity ?? 0),
+        name: p?.title || "",
+        price: Number(it.price) || undefined,
+        image: p?.images?.[0]?.url,
+        productCode: it.stockCode ? String(it.stockCode) : undefined,
+      };
+    });
+    return { platform: "idx", error: null, rows };
+  } catch (e) {
+    return { platform: "idx", error: idxErr(e), rows: [] };
+  }
+}
+
+/* Gönderim: aynı anda gelen istekler birleştirilir. Fiyat veya stoktan yalnızca biri
+   değişiyorsa diğeri Idefix'teki mevcut değerle birlikte gönderilir (sıfırlanmasın). */
+let idxPend = null;
+let idxChain = Promise.resolve();
+
+function idxEnqueue(barcode, patch) {
+  if (!idxConfigured()) return Promise.resolve({ ok: false, message: "Idefix API bilgisi eksik." });
+  return new Promise((resolve) => {
+    if (!idxPend) {
+      idxPend = { items: new Map(), waiters: [] };
+      setTimeout(idxFlush, 2000);
+    }
+    const code = String(barcode).trim();
+    idxPend.items.set(code, { ...idxPend.items.get(code), ...patch });
+    idxPend.waiters.push({ code, resolve });
+  });
+}
+
+function idxFlush() {
+  const b = idxPend;
+  idxPend = null;
+  if (!b) return;
+  idxChain = idxChain.then(async () => {
+    const results = new Map();
+    try {
+      const current = new Map((await idxInventory()).map((it) => [String(it.barcode).trim(), it]));
+      const items = [];
+      for (const [code, patch] of b.items) {
+        const cur = current.get(code);
+        if (!cur) { results.set(code, { ok: false, message: "Idefix envanterinde bu barkod yok." }); continue; }
+        const price = patch.price ?? Number(cur.price);
+        const compare = Number(cur.comparePrice) || 0;
+        items.push({ barcode: code, price, comparePrice: compare >= price ? compare : 0, inventoryQuantity: patch.stock ?? Number(cur.inventoryQuantity) });
+      }
+      for (let i = 0; i < items.length; i += 500) {
+        const chunk = items.slice(i, i + 500);
+        const data = await idxCall("post", `/pim/catalog/${idxVendor()}/inventory-upload`, { data: { items: chunk } });
+        chunk.forEach((x) => results.set(x.barcode, { ok: true, message: "Idefix kuyruğuna alındı", taskId: data?.batchRequestId }));
+      }
+    } catch (e) {
+      const fail = { ok: false, message: idxErr(e) };
+      b.items.forEach((_, code) => { if (!results.has(code)) results.set(code, fail); });
+    }
+    b.waiters.forEach((w) => w.resolve(results.get(w.code)));
+  });
+}
+
+const idxQty = (q) => Math.max(0, Math.floor(Number(q) || 0));
+const pushStockToIdefix = (barcode, quantity) => idxEnqueue(barcode, { stock: idxQty(quantity) });
+const pushListingToIdefix = (barcode, quantity, price) => idxEnqueue(barcode, { stock: idxQty(quantity), price: Math.round(Number(price) * 100) / 100 });
+
+// Bağlantı testi (yalnızca okur): /api/idx-debug?what=products | orders
+app.get("/api/idx-debug", requireAuth, async (req, res) => {
+  if (!idxConfigured()) return res.status(400).json({ ok: false, error: "IDEFIX_VENDOR_ID / IDEFIX_API_KEY / IDEFIX_API_SECRET eksik." });
+  try {
+    if (req.query.what === "orders") {
+      const data = await idxCall("get", `/oms/${idxVendor()}/list`, { params: { page: 1, limit: 2 } });
+      return res.json({ ok: true, toplam: data?.totalCount, normalize: (data?.items || []).map(normalizeIdxShipment) });
+    }
+    const data = await idxCall("get", `/pim/catalog/${idxVendor()}/inventory/list`, { params: { page: 1, limit: 3 } });
+    res.json({ ok: true, ham: (data?.items || []).slice(0, 3) });
+  } catch (e) {
+    res.status(502).json({ ok: false, error: idxErr(e), status: e.response?.status || null });
+  }
+});
+
+/* ==================================================================
    PLATFORM KAYDI — yeni bir pazaryeri eklemek için buraya bir satır
 ================================================================== */
 const PLATFORMS = [
@@ -2430,6 +2629,7 @@ const PLATFORMS = [
   { id: "koctas", name: "Koçtaş", color: "#F58220", configured: koctasConfigured, fetchOrders: fetchKoctasOrders, pushStock: pushStockToKoctas, fetchStock: fetchStockKoctas, stockPullVerified: false, verified: false, panelUrl: `https://${koctasHost()}/` },
   // Pazarama (İş Ortağım API) — kamuya açık dokümanlardan yazıldı, canlı doğrulama için /api/pz-debug kullan.
   { id: "pz", name: "Pazarama", color: "#2D6CDF", configured: pzConfigured, fetchOrders: fetchPazaramaOrders, pushStock: pushStockToPazarama, fetchStock: fetchStockPazarama, stockPullVerified: false, verified: false, panelUrl: "https://isortagim.pazarama.com/" },
+  { id: "idx", name: "Idefix", color: "#E4002B", configured: idxConfigured, fetchOrders: fetchIdefixOrders, pushStock: pushStockToIdefix, fetchStock: fetchStockIdefix, stockPullVerified: false, verified: false },
 ];
 
 /* ==================================================================
@@ -3015,6 +3215,17 @@ async function processNewOrdersAndSync(ordersByPlatform) {
       }
       return;
     }
+    // Idefix: bağlanma anından ÖNCEKİ siparişlerden stok düşülmez (eski kurulumlardaki "*" işareti de dahil)
+    if (pid === "idx" && idxConfigured()) {
+      let mark = [...baselined].find((x) => x.startsWith("idx-since:"));
+      if (!mark) { mark = `idx-since:${Date.now()}`; baselined.add(mark); baselineChanged = true; }
+      const since = Number(mark.split(":")[1]);
+      orders.forEach((o) => {
+        if (!o.date || o.date < since) processedPackages.add(`idx:${o.packageId || o.orderNumber}`);
+        else handleOrder(o);
+      });
+      return;
+    }
     if (!baselined.has("*") && pid && !baselined.has(pid)) {
       if (orders.length) {
         orders.forEach((o) => {
@@ -3185,6 +3396,9 @@ async function fetchOrdersRange(pid, from, to) {
   } else if (pid === "pz") {
     if (!pzConfigured()) throw new Error("Pazarama API bilgisi eksik.");
     for (const [a, b] of windows(7 * DAY)) await tryWin("Pazarama", async () => { out.push(...(await pzOrdersWindow(a, b + 60000))); });
+  } else if (pid === "idx") {
+    if (!idxConfigured()) throw new Error("Idefix API bilgisi eksik.");
+    for (const [a, b] of windows(7 * DAY)) await tryWin("Idefix", async () => { out.push(...(await idxShipments(a, b)).map(normalizeIdxShipment)); });
   } else if (pid === "koctas") {
     if (!koctasConfigured()) throw new Error("Koçtaş API bilgisi eksik.");
     const url = `https://${koctasHost()}/api/orders`;
@@ -3700,7 +3914,7 @@ function bfInvoiceModel(order, vatRate, uuid) {
   const name = clean(order.customer, 100) || "Müşteri";
   const city = clean(order.city, 50) || "Merkez", town = clean(order.district, 50) || city;
   const addr = clean(order.address, 300) || `${town} / ${city}`;
-  const platName = ({ hb: "Hepsiburada", ty: "Trendyol", n11: "N11", cs: "Çiçeksepeti", koctas: "Koçtaş", pz: "Pazarama", store: "Mağaza" })[order.platform] || order.platform;
+  const platName = ({ hb: "Hepsiburada", ty: "Trendyol", n11: "N11", cs: "Çiçeksepeti", koctas: "Koçtaş", pz: "Pazarama", idx: "Idefix", store: "Mağaza" })[order.platform] || order.platform;
   const prodLabel = (() => {
     const fromLines = (order.lines || []).map((l) => { const n = clean(l.name, 200); return n ? (Number(l.quantity) > 1 ? `${n} x${Number(l.quantity)}` : n) : ""; }).filter(Boolean).join(", ");
     const ps = clean(order.productSummary, 250);
@@ -4031,7 +4245,7 @@ function buildEArchiveXml({ id, uuid, order, vatRate, sup, now, variant = 0 }) {
     const ps = String(order.productSummary || "").replace(/\s+/g, " ").trim();
     return (fromLines || (ps && ps !== "—" ? ps : "")).slice(0, 250);
   })();
-  const platName = ({ hb: "Hepsiburada", ty: "Trendyol", n11: "N11", cs: "Çiçeksepeti", koctas: "Koçtaş", pz: "Pazarama", store: "Mağaza" })[order.platform] || order.platform;
+  const platName = ({ hb: "Hepsiburada", ty: "Trendyol", n11: "N11", cs: "Çiçeksepeti", koctas: "Koçtaş", pz: "Pazarama", idx: "Idefix", store: "Mağaza" })[order.platform] || order.platform;
   return `<?xml version="1.0" encoding="UTF-8"?>
 <Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2" xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2" xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2" xmlns:ext="urn:oasis:names:specification:ubl:schema:xsd:CommonExtensionComponents-2" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
 <ext:UBLExtensions><ext:UBLExtension><ext:ExtensionContent/></ext:UBLExtension></ext:UBLExtensions>
