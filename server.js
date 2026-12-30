@@ -2109,6 +2109,8 @@ async function pushListingToPlatform(platformId, sku, quantity, price) {
     }
     case "pz":
       return pushListingToPazarama(sku, quantity, price);
+    case "ptt":
+      return pushListingToPtt(sku, quantity, price);
     case "idx":
       return pushListingToIdefix(sku, quantity, price);
     case "koctas": {
@@ -2792,6 +2794,111 @@ app.get("/api/idx/fast-listing-result", requireAuth, async (req, res) => {
 /* ==================================================================
    PLATFORM KAYDI — yeni bir pazaryeri eklemek için buraya bir satır
 ================================================================== */
+/* ==================================================================
+   PTTAVM (REST, developers.pttavm.com/tr)
+   - Render > Environment: PTT_API_KEY, PTT_ACCESS_TOKEN
+   - Bağlantı testi: /api/ptt-debug?what=orders | products
+================================================================== */
+const PTT_API = "https://integration-api.pttavm.com/api/v1";
+const pttConfigured = () => !!(process.env.PTT_API_KEY && process.env.PTT_ACCESS_TOKEN);
+function pttErr(e) {
+  const st = e.response?.status, d = e.response?.data;
+  if (st === 401 || st === 403) return `PttAVM yetki hatası (${st}) — Api-Key / token'ı kontrol et.`;
+  if (d) return `PttAVM hata ${st}: ${(typeof d === "string" ? d : JSON.stringify(d)).slice(0, 250)}`;
+  return `PttAVM: ${e.message}`;
+}
+async function pttCall(method, apiPath, { params, data } = {}) {
+  const resp = await axios({ method, url: PTT_API + apiPath, params, data, timeout: 30000, headers: {
+    "Api-Key": String(process.env.PTT_API_KEY).trim(), "access-token": String(process.env.PTT_ACCESS_TOKEN).trim(),
+    "X-Correlation-Id": crypto.randomUUID(), "Content-Type": "application/json" } });
+  return resp.data;
+}
+const PTT_STATUS = {
+  kargo_yapilmasi_bekleniyor: "Hazırlanabilir", havale_onayi_bekleniyor: "Havale onayı bekliyor", onay_surecinde: "Onay sürecinde",
+  gonderilmis: "Kargoda", "gonderilmiş": "Kargoda", tamamlandi: "Tamamlandı", iptal: "İptal edildi", iade: "İade",
+  gondericisine_teslim_edildi: "Göndericiye döndü", odeme_gecersiz: "Ödeme geçersiz",
+};
+const PTT_DEAD = ["iptal", "iade", "odeme_gecersiz", "gondericisine_teslim_edildi"];
+const PTT_WAIT = ["havale_onayi_bekleniyor", "onay_surecinde"]; // ödeme kesinleşmeden stok düşülmez
+function normalizePttOrder(o) {
+  const all = o.siparisUrunler || [];
+  const live = all.filter((i) => !PTT_DEAD.includes(i.siparisDurumu));
+  const items = live.length ? live : all;
+  const lines = items.map((i) => ({ barcode: String(i.variantBarkod || i.urunBarkod || "").trim(), quantity: Number(i.toplamIslemAdedi || 1), name: i.urun || o.urunAdi || "" }));
+  const raw = items[0]?.siparisDurumu || "";
+  let t = String(o.islemTarihi || "");
+  if (t && !/(Z|[+-]\d{2}:?\d{2})$/.test(t)) t += "+03:00";
+  return {
+    platform: "ptt", orderNumber: String(o.siparisNo || "—"), packageId: String(o.siparisNo || ""),
+    customer: `${o.musteriAdi || ""} ${o.musteriSoyadi || ""}`.trim() || "Müşteri",
+    city: String(o.siparisIli || "").trim(),
+    productSummary: lines.map((l) => `${l.name || l.barcode || "Ürün"} x${l.quantity}`).join(", ") || "—",
+    amount: items.reduce((a, i) => a + Number(i.kdvDahilToplamTutar || 0), 0),
+    status: PTT_STATUS[raw] || raw || "—", rawStatus: raw, date: Date.parse(t) || null, lines,
+    ...pickCargo(o),
+  };
+}
+async function pttOrdersWindow(a, b) { // en fazla 40 günlük aralık
+  const day = (ms) => new Date(ms + 3 * 3600000).toISOString().slice(0, 10);
+  const data = await pttCall("get", "/orders/search", { params: { startDate: day(a), endDate: day(b + 86400000), isActiveOrders: false } });
+  if (!Array.isArray(data)) throw new Error("beklenmeyen sipariş yanıtı: " + JSON.stringify(data).slice(0, 200));
+  return data.map(normalizePttOrder);
+}
+async function fetchPttOrders() {
+  if (!pttConfigured()) return { platform: "ptt", error: "PttAVM API bilgileri eksik (PTT_API_KEY / PTT_ACCESS_TOKEN).", orders: [] };
+  try {
+    const all = await pttOrdersWindow(Date.now() - 14 * 86400000, Date.now());
+    return { platform: "ptt", error: null,
+      orders: all.filter((o) => !PTT_DEAD.includes(o.rawStatus) && !PTT_WAIT.includes(o.rawStatus)),
+      displayOnly: all.filter((o) => PTT_DEAD.includes(o.rawStatus) || PTT_WAIT.includes(o.rawStatus)) };
+  } catch (e) { return { platform: "ptt", error: pttErr(e), orders: [] }; }
+}
+async function fetchStockPtt() {
+  if (!pttConfigured()) return { platform: "ptt", error: "PttAVM API bilgileri eksik.", rows: [] };
+  try {
+    const found = new Map();
+    for (const isActive of [true, false]) for (const isInStock of [true, false]) {
+      for (let searchPage = 0; searchPage <= 500; searchPage++) {
+        const data = await pttCall("get", "/products/search", { params: { categoryId: 0, subCategoryId: 0, merchantCategoryId: 0, isActive, isInStock, searchPage } });
+        let added = 0;
+        for (const p of Array.isArray(data) ? data : []) {
+          const barcode = String(p.barkod || "").trim();
+          if (!barcode || found.has(barcode)) continue;
+          added++;
+          found.set(barcode, { barcode, stock: Number(p.miktar || 0), name: p.urunAdi || "", price: Number(p.kdVli) || undefined,
+            image: p.resim1Url || p.resimListesi?.[0]?.url || undefined, productCode: p.urunKodu ? String(p.urunKodu) : undefined });
+        }
+        if (!added && searchPage > 0) break;
+        await sleepMs(300);
+      }
+    }
+    return { platform: "ptt", error: null, rows: [...found.values()] };
+  } catch (e) { return { platform: "ptt", error: pttErr(e), rows: [] }; }
+}
+async function pttUpdate(barcode, patch) {
+  if (!pttConfigured()) return { ok: false, message: "PttAVM API bilgisi eksik." };
+  try {
+    const r = await pttCall("post", "/products/stock-prices", { data: { items: [{ barcode: String(barcode), ...patch }] } });
+    if (r?.success === false) return { ok: false, message: r.message || "PttAVM reddetti" };
+    return { ok: true, message: "PttAVM kuyruğuna alındı" + (r?.trackingId ? ` (${r.trackingId})` : "") };
+  } catch (e) { return { ok: false, message: pttErr(e) }; }
+}
+const pttQty = (q) => Math.min(9999, Math.max(0, Math.floor(Number(q) || 0)));
+const pushStockToPtt = (barcode, quantity) => pttUpdate(barcode, { quantity: pttQty(quantity) });
+const pushListingToPtt = (barcode, quantity, price) =>
+  pttUpdate(barcode, { quantity: pttQty(quantity), ...(Number(price) > 1 ? { priceWithVAT: Number(price) } : {}) });
+app.get("/api/ptt-debug", requireAuth, async (req, res) => {
+  if (!pttConfigured()) return res.status(400).json({ ok: false, error: "PTT_API_KEY / PTT_ACCESS_TOKEN eksik." });
+  try {
+    if (req.query.what === "products") {
+      const r = await fetchStockPtt();
+      return res.json({ ok: !r.error, error: r.error, adet: r.rows.length, ornek: r.rows.slice(0, 3) });
+    }
+    const orders = await pttOrdersWindow(Date.now() - 14 * 86400000, Date.now());
+    res.json({ ok: true, adet: orders.length, durumlar: [...new Set(orders.map((o) => o.rawStatus))] });
+  } catch (e) { res.status(502).json({ ok: false, error: pttErr(e) }); }
+});
+
 const PLATFORMS = [
   { id: "hb", name: "Hepsiburada", color: "#FF6A00", configured: hbConfigured, fetchOrders: fetchHepsiburadaOrders, pushStock: pushStockToHepsiburada, fetchStock: fetchStockHepsiburada, stockPullVerified: false, verified: true, panelUrl: "https://merchant.hepsiburada.com/" },
   { id: "ty", name: "Trendyol", color: "#00C2B2", configured: tyConfigured, fetchOrders: fetchTrendyolOrders, pushStock: pushStockToTrendyol, fetchStock: fetchStockTrendyol, stockPullVerified: true, verified: true, panelUrl: "https://partner.trendyol.com/" },
@@ -2805,6 +2912,7 @@ const PLATFORMS = [
   // Pazarama (İş Ortağım API) — kamuya açık dokümanlardan yazıldı, canlı doğrulama için /api/pz-debug kullan.
   { id: "pz", name: "Pazarama", color: "#2D6CDF", configured: pzConfigured, fetchOrders: fetchPazaramaOrders, pushStock: pushStockToPazarama, fetchStock: fetchStockPazarama, stockPullVerified: false, verified: false, panelUrl: "https://isortagim.pazarama.com/" },
   { id: "idx", name: "Idefix", color: "#E4002B", configured: idxConfigured, fetchOrders: fetchIdefixOrders, pushStock: pushStockToIdefix, fetchStock: fetchStockIdefix, stockPullVerified: false, verified: false },
+  { id: "ptt", name: "PttAVM", color: "#FFC20E", configured: pttConfigured, fetchOrders: fetchPttOrders, pushStock: pushStockToPtt, fetchStock: fetchStockPtt, stockPullVerified: false, verified: false, panelUrl: "https://tedarikci.pttavm.com/" },
 ];
 
 /* ==================================================================
@@ -3391,12 +3499,12 @@ async function processNewOrdersAndSync(ordersByPlatform) {
       return;
     }
     // Idefix: bağlanma anından ÖNCEKİ siparişlerden stok düşülmez (eski kurulumlardaki "*" işareti de dahil)
-    if (pid === "idx" && idxConfigured()) {
-      let mark = [...baselined].find((x) => x.startsWith("idx-since:"));
-      if (!mark) { mark = `idx-since:${Date.now()}`; baselined.add(mark); baselineChanged = true; }
+    if ((pid === "idx" && idxConfigured()) || (pid === "ptt" && pttConfigured())) {
+      let mark = [...baselined].find((x) => x.startsWith(`${pid}-since:`));
+      if (!mark) { mark = `${pid}-since:${Date.now()}`; baselined.add(mark); baselineChanged = true; }
       const since = Number(mark.split(":")[1]);
       orders.forEach((o) => {
-        if (!o.date || o.date < since) processedPackages.add(`idx:${o.packageId || o.orderNumber}`);
+        if (!o.date || o.date < since) processedPackages.add(`${pid}:${o.packageId || o.orderNumber}`);
         else handleOrder(o);
       });
       return;
@@ -3571,6 +3679,9 @@ async function fetchOrdersRange(pid, from, to) {
   } else if (pid === "pz") {
     if (!pzConfigured()) throw new Error("Pazarama API bilgisi eksik.");
     for (const [a, b] of windows(7 * DAY)) await tryWin("Pazarama", async () => { out.push(...(await pzOrdersWindow(a, b + 60000))); });
+  } else if (pid === "ptt") {
+    if (!pttConfigured()) throw new Error("PttAVM API bilgisi eksik.");
+    for (const [a, b] of windows(30 * DAY)) await tryWin("PttAVM", async () => { out.push(...(await pttOrdersWindow(a, b))); });
   } else if (pid === "idx") {
     if (!idxConfigured()) throw new Error("Idefix API bilgisi eksik.");
     for (const [a, b] of windows(7 * DAY)) await tryWin("Idefix", async () => { out.push(...(await idxShipments(a, b)).map(normalizeIdxShipment)); });
@@ -4089,7 +4200,7 @@ function bfInvoiceModel(order, vatRate, uuid) {
   const name = clean(order.customer, 100) || "Müşteri";
   const city = clean(order.city, 50) || "Merkez", town = clean(order.district, 50) || city;
   const addr = clean(order.address, 300) || `${town} / ${city}`;
-  const platName = ({ hb: "Hepsiburada", ty: "Trendyol", n11: "N11", cs: "Çiçeksepeti", koctas: "Koçtaş", pz: "Pazarama", idx: "Idefix", store: "Mağaza" })[order.platform] || order.platform;
+  const platName = ({ hb: "Hepsiburada", ty: "Trendyol", n11: "N11", cs: "Çiçeksepeti", koctas: "Koçtaş", pz: "Pazarama", idx: "Idefix", ptt: "PttAVM", store: "Mağaza" })[order.platform] || order.platform;
   const prodLabel = (() => {
     const fromLines = (order.lines || []).map((l) => { const n = clean(l.name, 200); return n ? (Number(l.quantity) > 1 ? `${n} x${Number(l.quantity)}` : n) : ""; }).filter(Boolean).join(", ");
     const ps = clean(order.productSummary, 250);
@@ -4420,7 +4531,7 @@ function buildEArchiveXml({ id, uuid, order, vatRate, sup, now, variant = 0 }) {
     const ps = String(order.productSummary || "").replace(/\s+/g, " ").trim();
     return (fromLines || (ps && ps !== "—" ? ps : "")).slice(0, 250);
   })();
-  const platName = ({ hb: "Hepsiburada", ty: "Trendyol", n11: "N11", cs: "Çiçeksepeti", koctas: "Koçtaş", pz: "Pazarama", idx: "Idefix", store: "Mağaza" })[order.platform] || order.platform;
+  const platName = ({ hb: "Hepsiburada", ty: "Trendyol", n11: "N11", cs: "Çiçeksepeti", koctas: "Koçtaş", pz: "Pazarama", idx: "Idefix", ptt: "PttAVM", store: "Mağaza" })[order.platform] || order.platform;
   return `<?xml version="1.0" encoding="UTF-8"?>
 <Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2" xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2" xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2" xmlns:ext="urn:oasis:names:specification:ubl:schema:xsd:CommonExtensionComponents-2" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
 <ext:UBLExtensions><ext:UBLExtension><ext:ExtensionContent/></ext:UBLExtension></ext:UBLExtensions>
